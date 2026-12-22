@@ -180,12 +180,12 @@ class WandAudioStreamer:
         transport: str = "udp",
         bt_send_cb: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> Dict[str, Any]:
-        mode = "bt_rfcomm" if str(transport or "udp").lower() == "bt_rfcomm" else "udp"
+        mode = transport if transport in ("tcp", "bt_rfcomm") else "udp"
         ip = (target_ip or "").strip()
         if mode == "udp" and not ip:
             self.last_error = "no_target_pen_ip"
             return {"ok": False, "reason": "no_target_pen_ip", **self.get_status()}
-        if mode == "bt_rfcomm" and bt_send_cb is None:
+        if mode in ("tcp", "bt_rfcomm") and bt_send_cb is None:
             self.last_error = "no_bt_send_callback"
             return {"ok": False, "reason": "no_bt_send_callback", **self.get_status()}
 
@@ -195,7 +195,7 @@ class WandAudioStreamer:
 
             self._stop_evt.clear()
             self.transport_mode = mode
-            self.target_ip = ip if mode == "udp" else "bt_rfcomm"
+            self.target_ip = ip if mode != "bt_rfcomm" else "bt_rfcomm"
             self.device_name = (device_name or "default").strip()
             self.packets_tx = 0
             self.last_error = ""
@@ -287,7 +287,7 @@ class WandAudioStreamer:
                     )
                     if converted:
                         pcm_buf.extend(converted)
-                        if transport_mode == "bt_rfcomm" and bt_send_cb is not None:
+                        if transport_mode in ("tcp", "bt_rfcomm") and bt_send_cb is not None:
                             for frame in chunk_pcm_for_bt_rfcomm(pcm_buf):
                                 try:
                                     if bt_send_cb(frame):

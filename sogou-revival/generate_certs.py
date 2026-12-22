@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import List, Set
 
 BASE_DIR = Path(__file__).resolve().parent
-CERTS_DIR = BASE_DIR / "certs"
+CERTS_DIR = Path(os.getenv("VIBEWAND_DATA_DIR") or BASE_DIR) / "certs"
 
 SOGOU_REVIVAL_DOMAINS: List[str] = [
     "api.zhiyin.sogou.com",

@@ -582,7 +582,7 @@ fn run_agent_session(
     );
 
     // 5. Continuous event loop: answer incoming BlueZ Agent calls & process HUD pair requests
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
     let mut pending_pair: Option<(u32, String, String)> = None; // (serial, mac, name)
     let mut pending_find: Option<(u32, String)> = None; // (serial, name)
 

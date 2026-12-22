@@ -1,0 +1,274 @@
+import SwiftUI
+import AppKit
+
+private let resources = Bundle.main.resourceURL!
+private let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("VibeWand")
+private let mint = Color(red:0.42,green:0.94,blue:0.78)
+private let peach = Color(red:1,green:0.7,blue:0.5)
+private let blue = Color(red:0.57,green:0.78,blue:1)
+private let cat = NSImage(contentsOf: resources.appendingPathComponent("cat.png"))!
+
+private func query(_ path: String) async -> [String:Any]? {
+    let url = URL(string:"http://127.0.0.1:8765/api/"+path)!
+    guard let (data,_) = try? await URLSession.shared.data(for: URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:1.5)) else { return nil }
+    return try? JSONSerialization.jsonObject(with:data) as? [String:Any]
+}
+
+private func runPen(_ action: String) -> (Bool,String) {
+    let task = Process(), pipe = Pipe()
+    task.executableURL = URL(fileURLWithPath:"/bin/bash")
+    task.arguments = [resources.appendingPathComponent("Pen/flash.sh").path,action,"--confirmed"]
+    task.standardOutput = pipe
+    task.standardError = pipe
+    do { try task.run() } catch { return (false,error.localizedDescription) }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    return (task.terminationStatus == 0,String(decoding:data,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines))
+}
+
+@MainActor final class Wand: NSObject, NSApplicationDelegate, ObservableObject {
+    @Published var service = false
+    @Published var pairedPen = ""
+    @Published var online = false
+    @Published var trusted = false
+    @Published var live = false
+    @Published var busy = false
+    @Published var battery = -1
+    @Published var transport = ""
+    @Published var error = ""
+    @Published var message = "USB 仅在安装或恢复时需要。"
+    @Published var failed = false
+    @Published var driver = false
+    @Published var labelDraft = ""
+    @Published var savedLabel = ""
+    @Published var labelSession = ""
+    @Published var suffix = ""
+    @Published var labelFeedback = ""
+    @Published var saving = false
+    var labelValid: Bool {
+        labelDraft.isEmpty || (labelDraft.count <= 8 && labelDraft.allSatisfy {
+            $0.unicodeScalars.count == 1 && $0.unicodeScalars.allSatisfy { scalar in
+                (0x4E00...0x9FFF).contains(scalar.value) || (scalar.isASCII && CharacterSet.alphanumerics.contains(scalar))
+            }
+        })
+    }
+    func saveLabel() {
+        guard !saving, !labelSession.isEmpty, labelValid, labelDraft != savedLabel else { return }
+        let session = labelSession, text = labelDraft
+        saving = true
+        labelFeedback = ""
+        Task {
+            defer { saving = false }
+            var request = URLRequest(url: URL(string:"http://127.0.0.1:8765/api/pen-label")!, timeoutInterval:6)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField:"Content-Type")
+            do {
+                request.httpBody = try JSONSerialization.data(withJSONObject:["session_id":session, "label":text])
+                let (data,_) = try await URLSession.shared.data(for:request)
+                guard session == labelSession else { return }
+                let result = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+                if result?["ok"] as? Bool == true {
+                    savedLabel = text
+                    labelFeedback = text.isEmpty ? "已恢复默认标题" : "已保存到笔上"
+                } else { labelFeedback = result?["error"] as? String ?? "保存失败" }
+            } catch {
+                if session == labelSession { labelFeedback = "未收到确认，请重试" }
+            }
+        }
+    }
+    @Published var confirmation = "install"
+    @Published var asking = false
+    private var bridge: Process?
+    private var started = false
+    private var loop: Task<Void,Never>?
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.activate(ignoringOtherApps:true)
+        loop = Task {
+            while !Task.isCancelled {
+                await refresh()
+                if !started {
+                    started = true
+                    if !service { launchBridge() }
+                }
+                try? await Task.sleep(for:.seconds(3))
+            }
+        }
+    }
+    func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
+        if busy || (live && bridge?.isRunning == true) { NSSound.beep(); return .terminateCancel }
+        return .terminateNow
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        loop?.cancel()
+        if bridge?.isRunning == true { bridge?.terminate() }
+    }
+    func refresh() async {
+        let status = await query("status")
+        let mic = await query("mic")
+        service = status?["wand_online"] != nil
+        pairedPen = status?["paired_pen"] as? String ?? ""
+        online = status?["connected"] as? Bool ?? false
+        let session = (status?["sessions_count"] as? Int == 1) ? (status?["label_session"] as? String ?? "") : ""
+        let current = status?["pen_label"] as? String ?? ""
+        if labelSession != session || (!saving && labelDraft == savedLabel && current != savedLabel) {
+            labelSession = session
+            savedLabel = current
+            labelDraft = current
+            labelFeedback = ""
+        }
+        suffix = status?["pen_suffix"] as? String ?? ""
+        battery = status?["battery"] as? Int ?? -1
+        transport = status?["transport"] as? String ?? ""
+        live = mic?["active"] as? Bool ?? false
+        trusted = mic?["accessibility_trusted"] as? Bool ?? false
+        driver = FileManager.default.fileExists(atPath:"/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
+        if service { error = mic?["last_error"] as? String ?? "" }
+    }
+    func launchBridge() {
+        guard !service, bridge?.isRunning != true else { return }
+        let p = Process()
+        do {
+            try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let url = support.appendingPathComponent("bridge.log")
+            FileManager.default.createFile(atPath:url.path,contents:nil,attributes:[.posixPermissions:0o600])
+            let log = try FileHandle(forWritingTo:url)
+            p.standardOutput = log
+            p.standardError = log
+            var env = ProcessInfo.processInfo.environment
+            env["PYTHONHOME"] = resources.appendingPathComponent("runtime").path
+            env["VIBEWAND_DATA_DIR"] = support.path
+            env["PYTHONPATH"] = nil
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
+            p.environment = env
+            p.currentDirectoryURL = support
+            p.executableURL = resources.appendingPathComponent("runtime/bin/WandBridge")
+            p.arguments = ["-B","-s","-u",resources.appendingPathComponent("start.py").path,"--with-sogou-revival"]
+            p.terminationHandler = { [weak self] _ in
+                DispatchQueue.main.async { self?.error = "服务已停止，请重试或查看日志。" }
+            }
+            try p.run()
+            bridge = p
+            error = ""
+        } catch { self.error = error.localizedDescription }
+    }
+    func pen(_ action:String) {
+        guard !busy, !live else { return }
+        busy = true
+        failed = false
+        message = action == "check" ? "正在检查 USB…" : "正在检查、写入并等待重启，请勿断开 USB。"
+        Task {
+            let (ok,info) = await Task.detached { runPen(action) }.value
+            failed = !ok
+            message = info.components(separatedBy:"\n").suffix(2).joined(separator:"\n")
+            busy = false
+        }
+    }
+}
+
+struct Panel: View {
+    @EnvironmentObject var model: Wand
+    func link(_ url:String) { NSWorkspace.shared.open(URL(string:url)!) }
+    func tag(_ text:String, _ ok:Bool) -> some View {
+        HStack(spacing:6) {
+            Circle().fill(ok ? mint : peach).frame(width:7,height:7)
+            Text(text).font(.system(size:12,weight:.medium))
+        }.padding(.vertical,6).padding(.horizontal,10).background(.white.opacity(0.06),in:Capsule())
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:18) {
+            HStack {
+                Text("VibeWand").font(.system(size:23,weight:.bold,design:.rounded))
+                Spacer()
+                tag(model.service ? "服务在线" : "等待服务",model.service)
+            }
+            HStack(spacing:20) {
+                Image(nsImage:cat).resizable().interpolation(.none).scaledToFit().frame(width:96,height:96)
+                VStack(alignment:.leading,spacing:10) {
+                    Text(model.pairedPen.isEmpty ? "TR205   /   未绑定" : "TR205   /   已绑定 · \(model.pairedPen)").font(.system(size:11,weight:.bold,design:.monospaced)).foregroundStyle(blue)
+                    Text(model.live ? "正在听写" : model.online ? "词典笔已连接" : "等待词典笔").font(.system(size:24,weight:.semibold))
+                    if model.online {
+                        HStack(spacing:14) {
+                            Label(model.transport == "wifi" ? "Wi-Fi" : model.transport.uppercased(),systemImage:"wifi")
+                            if model.battery >= 0 {
+                                Label("\(model.battery)%",systemImage:model.battery < 20 ? "battery.25" : "battery.75").foregroundStyle(model.battery < 20 ? peach : mint)
+                            }
+                        }.font(.system(size:14,weight:.medium,design:.rounded))
+                    } else { Text(model.pairedPen.isEmpty ? "请通过 USB 绑定这支笔。" : "请让笔和 Mac 连接同一 Wi-Fi。").foregroundStyle(.secondary) }
+                }
+                Spacer()
+            }.padding(18).background(LinearGradient(colors:[Color(red:0.14,green:0.19,blue:0.28),Color(red:0.12,green:0.13,blue:0.19)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:18))
+            HStack {
+                Button { link("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") } label: {
+                    tag(model.trusted ? "辅助功能已开启" : "开启辅助功能 ↗",model.trusted)
+                }.buttonStyle(.plain)
+                Button { if !model.driver { link("https://existential.audio/blackhole/") } } label: {
+                    tag(model.driver ? "BlackHole 2ch" : "安装 BlackHole ↗",model.driver)
+                }.buttonStyle(.plain).disabled(model.driver)
+                Spacer()
+                if model.service {
+                    Button("控制台 ↗"){link("http://127.0.0.1:8765/")}.buttonStyle(.link)
+                } else { Button("启动服务"){ model.launchBridge() } }
+            }
+            VStack(alignment:.leading,spacing:7) {
+                HStack {
+                    Text("本笔标签").font(.headline)
+                    if !model.suffix.isEmpty { Text("#" + model.suffix).font(.caption.monospaced()).foregroundStyle(blue) }
+                    Spacer()
+                    Text("\(model.labelDraft.count)/8").font(.caption.monospacedDigit()).foregroundStyle(model.labelValid ? Color.secondary : peach)
+                }
+                HStack {
+                    TextField("例如  办公室  或  Studio01", text:$model.labelDraft)
+                        .disabled(model.labelSession.isEmpty || model.saving)
+                        .onSubmit { model.saveLabel() }
+                        .onChange(of:model.labelDraft) { _,_ in model.labelFeedback = "" }
+                    Button(model.saving ? "保存中…" : "保存到笔") { model.saveLabel() }
+                        .disabled(model.labelSession.isEmpty || model.saving || !model.labelValid || model.labelDraft == model.savedLabel)
+                }.controlSize(.large)
+                Text(!model.online ? "连接词典笔后即可编辑" : model.labelSession.isEmpty ? "请只连接一支笔，并通过 USB 更新到新版" : !model.labelValid ? "限 1–8 个汉字、字母或数字" : model.labelFeedback.isEmpty ? "亮屏时常显，留空保存可恢复默认标题" : model.labelFeedback)
+                    .font(.caption).foregroundStyle(model.labelValid ? Color.secondary : peach)
+            }
+            if !model.error.isEmpty { Text(model.error).font(.caption).foregroundStyle(peach).lineLimit(2) }
+            Divider()
+            HStack {
+                Label("笔端程序", systemImage:"cable.connector").font(.headline)
+                Spacer()
+                if model.busy { ProgressView().controlSize(.small) }
+                Button("检查 USB"){model.pen("check")}.disabled(model.busy || model.live)
+            }
+            HStack {
+                Button("绑定或更新"){ model.confirmation = "install"; model.asking = true }.buttonStyle(.borderedProminent).tint(Color(red:0.24,green:0.43,blue:0.83))
+                Button("恢复上一版"){model.confirmation = "restore"; model.asking = true}
+                Spacer()
+                Button("查看日志"){NSWorkspace.shared.open(support)}.buttonStyle(.link)
+            }.controlSize(.large).disabled(model.busy || model.live)
+            Text(model.message).foregroundStyle(model.failed ? peach : Color.secondary).font(.system(size:12)).frame(maxWidth:.infinity,minHeight:34,alignment:.topLeading).textSelection(.enabled)
+        }.padding(24).frame(width:478).background(Color(red:0.075,green:0.082,blue:0.116))
+        .preferredColorScheme(.dark)
+        .alert(model.confirmation=="restore" ? "恢复 USB 连接的词典笔？" : "将 USB 连接的笔绑定到这台 Mac？",isPresented:$model.asking) {
+            Button("取消",role:.cancel){}
+            Button("确认并重启词典笔"){ model.pen(model.confirmation) }
+        } message: {
+            Text("请只连接一支搜狗 S10（TR205），确保已开启 ADB。"+(model.confirmation=="restore" ? "将恢复上次安装前备份的程序和配对。" : "将备份旧版，并替换这支笔和这台 Mac 各自原有的绑定。")+"不会改写原厂系统分区。")
+        }
+    }
+}
+
+@main struct VibeWand:App {
+    @NSApplicationDelegateAdaptor(Wand.self) var model
+    @Environment(\.openWindow) private var openWindow
+    var body:some Scene {
+        Window("VibeWand", id:"main") { Panel().environmentObject(model) }
+        .windowResizability(.contentSize)
+        .commands { CommandGroup(replacing:.newItem) { Button("显示主窗口"){openWindow(id:"main")}.keyboardShortcut("1") } }
+        MenuBarExtra("VibeWand", systemImage:model.live ? "mic.fill" : "pencil.tip") {
+            Text(model.online ? "TR205  ·  \(model.battery)%" : "等待词典笔")
+            Button("显示 VibeWand") {
+                openWindow(id:"main")
+                NSApp.activate(ignoringOtherApps:true)
+            }
+            Divider()
+            Button("退出 VibeWand") { NSApp.terminate(nil) }.disabled(model.busy || model.live)
+        }
+    }
+}

@@ -8,12 +8,10 @@ use std::time::SystemTime;
 
 pub const MOUSE_CONFIG_PATH: &str = "/userdata/vibewand/mouse_config.json";
 pub const VIBEWAND_CONFIG_PATH: &str = "/userdata/vibewand/config.json";
-pub const VIBEWAND_HOST_IP_FILE: &str = "/tmp/vibewand_host.ip";
 pub const CURRENT_CONFIG_VERSION: u32 = 5;
 
 pub const DEFAULT_UDP_PORT: u16 = 8768;
 pub const DEFAULT_LOCAL_FORWARD_PORT: u16 = 18768;
-pub const DEFAULT_DISCOVER_PORT: u16 = 8767;
 
 #[derive(Clone, Debug)]
 pub struct MouseConfig {
@@ -133,11 +131,7 @@ impl Default for MouseConfig {
 
             udp_port: DEFAULT_UDP_PORT,
             local_forward_port: DEFAULT_LOCAL_FORWARD_PORT,
-            host_ips: vec![
-                "192.168.137.1".to_string(),
-                // Configured host LAN IP can be appended via /userdata/vibewand/mouse_config.json
-                "127.0.0.1".to_string(),
-            ],
+            host_ips: Vec::new(),
         }
     }
 }

@@ -142,8 +142,8 @@ while :; do
         "${DAEMON_BIN}" >"${LOG_DIR}/vibewandd.log" 2>&1 &
         DAEMON_PID=$!
 
-        # Disable Wi-Fi radio power save so 120Hz optical mouse UDP has <2ms jitter
-        iw dev wlan0 set power_save off >/dev/null 2>&1 || true
+        # Keep wireless connectivity in power-save mode between packets.
+        iw dev wlan0 set power_save on >/dev/null 2>&1 || true
 
         # Start optical pen mouse daemon if installed
         MOUSE_PID=""
@@ -154,8 +154,7 @@ while :; do
 
         sleep 0.25
 
-        # Ensure TR205 LCD backlight is ON and launch 320x170 fullscreen Wayland QML HUD
-        wake_backlight
+        # The daemon owns brightness and screen state, including across HUD restarts.
         (cd "${QML_DIR}" && exec /usr/bin/qmlscene --fullscreen "${QML_MAIN}") >"${LOG_DIR}/qmlscene.log" 2>&1 &
         QML_PID=$!
 
@@ -187,7 +186,6 @@ while :; do
                     break
                 fi
                 sleep 0.3
-                wake_backlight
                 (cd "${QML_DIR}" && exec /usr/bin/qmlscene --fullscreen "${QML_MAIN}") >>"${LOG_DIR}/qmlscene.log" 2>&1 &
                 QML_PID=$!
             fi

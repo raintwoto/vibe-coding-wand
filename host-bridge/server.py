@@ -13,10 +13,12 @@ Integrates:
 from __future__ import annotations
 
 import asyncio
+import pairing
 import base64
 import datetime as dt
 import os
 import socket
+import re
 import subprocess
 import sys
 import time
@@ -45,8 +47,9 @@ from config import (
     persist_recent_conversations_to_quota_file,
     read_quota_file,
 )
-from transports import PenSession, WandTransportGateway, normalize_bt_mac
+from transports import PenSession, WandTransportGateway, normalize_bt_mac, encode_ndjson
 from tts_engine import TTS_VOICE_PRESETS, TTSEngine, clamp_speaker_volume
+from mic_relay import Hotkey, MicRelay
 from win_input import (
     PenMouseSmoother,
     click_antigravity_delete_queued_msg,
@@ -299,6 +302,7 @@ class HostBridgeService:
 
     def get_status_snapshot(self) -> Dict[str, Any]:
         sess = self.gateway.primary_session()
+        pair = pairing.load()
         connected = sess is not None
         transport = sess.transport if sess else "offline"
         peer = sess.peer if sess else ""
@@ -344,10 +348,14 @@ class HostBridgeService:
             "ok": True,
             "connected": connected,
             "online": connected,
+            "paired_pen": pair[0][-4:] if pair else "",
             "wand_online": connected,
             "transport": transport,
             "peer": peer,
             "sessions_count": len(self.gateway.sessions),
+            "label_session": sess.session_id if sess and sess.pen_label is not None else "",
+            "pen_label": sess.pen_label if sess else None,
+            "pen_suffix": sess.pen_suffix if sess else "",
             "device": self.device_name,
             "battery": self.battery,
             "mode": self.wand_mode,
@@ -450,6 +458,16 @@ class HostBridgeService:
         )
         self.log_event("Gateway started (TCP :8766 / UDP Discovery :8767 / UDP Mouse :8768 / BT RFCOMM)")
 
+        # Wireless mic relay (pen PCM over UDP -> BlackHole virtual mic + app dictation hotkey)
+        self.mic: Optional[MicRelay] = None
+        if sys.platform == "darwin" and self.config.get("mic_enabled", True):
+            try:
+                self.mic = MicRelay(self.config, self.log_event)
+                self.mic.start()
+            except Exception as exc:
+                self.log_event(f"[mic] Wireless mic relay failed to start: {exc}")
+                self.mic = None
+
         # Background warmup of ASR so server port binds immediately
         asyncio.create_task(self._warmup_asr_bg())
 
@@ -469,6 +487,8 @@ class HostBridgeService:
         self._pc_approval_watch_task = asyncio.create_task(self._pc_approval_watch_loop())
 
     async def stop(self) -> None:
+        if getattr(self, "mic", None):
+            await asyncio.to_thread(self.mic.end)
         for t in (
             self._adb_task,
             self._quota_poll_task,
@@ -1122,6 +1142,12 @@ class HostBridgeService:
         return res
 
     async def _on_session_change(self) -> None:
+        current = self.gateway.primary_session()
+        if getattr(self, "_input_session", None) is not current:
+            self._input_session = current
+            self._mouse_max_seq = 0
+            if getattr(self, "mic", None) and self.mic.status().get("active"):
+                await asyncio.to_thread(self.mic.end)
         await self.broadcast_console({"type": "status", "data": self.get_status_snapshot()})
 
     async def broadcast_console(self, payload: Dict[str, Any]) -> None:
@@ -1226,31 +1252,20 @@ class HostBridgeService:
         target_ip: Optional[str] = None,
         transport: Optional[str] = None,
     ) -> Dict[str, Any]:
-        wifi_ip = (target_ip or self.get_pen_ipv4()).strip()
-        dev = (device or str(self.config.get("audio_stream_device", "default"))).strip() or "default"
-        bt_connected = self.gateway.has_bt_session()
-        bt_audio_enabled = bool(self.config.get("bt_voice_mode_audio", True))
         primary = self.gateway.primary_session()
+        if not primary or not primary.session_key:
+            return {"ok": False, "reason": "paired_pen_offline"}
+        dev = (device or str(self.config.get("audio_stream_device", "default"))).strip() or "default"
+        mode = "bt_rfcomm" if primary.transport == "bt" else "tcp"
+        loop = asyncio.get_running_loop()
 
-        chosen_transport = (transport or "").strip().lower()
-        if chosen_transport not in ("udp", "bt_rfcomm"):
-            if bt_connected and bt_audio_enabled and (not wifi_ip or (primary is not None and primary.transport == "bt")):
-                chosen_transport = "bt_rfcomm"
-            else:
-                chosen_transport = "udp"
+        def send(frame):
+            if self.gateway.primary_session() is not primary or loop.is_closed():
+                return False
+            asyncio.run_coroutine_threadsafe(primary.send_fn(encode_ndjson(frame)), loop)
+            return True
 
-        if chosen_transport == "bt_rfcomm":
-            if not bt_connected:
-                return {"ok": False, "reason": "bt_not_connected", **self.audio_streamer.get_status()}
-            res = await asyncio.to_thread(
-                self.audio_streamer.start,
-                "",
-                dev,
-                "bt_rfcomm",
-                self.gateway.send_to_bt_threadsafe,
-            )
-        else:
-            res = await asyncio.to_thread(self.audio_streamer.start, wifi_ip, dev)
+        res = await asyncio.to_thread(self.audio_streamer.start, primary.peer, dev, mode, send)
 
         if res.get("ok"):
             self.config.update({"audio_stream_enabled": True})
@@ -1384,7 +1399,19 @@ class HostBridgeService:
 
         # 1. Hotkey combinations (hotkey:ctrl+s, ctrl+z, ctrl+c, ctrl+v, enter, save, undo, ...)
         if act.startswith("hotkey:") or parse_hotkey_vks(act):
-            res = await asyncio.to_thread(send_hotkey, act_raw, dry_run=dry_run)
+            if sys.platform == "darwin" and key == "vol_down" and act == "hotkey:enter":
+                # Post directly, without a slow System Events window-title lookup.
+                keyboard = Hotkey()
+                if not keyboard.trusted():
+                    return {"ok": False, "reason": "accessibility_permission_required"}
+                if not dry_run:
+                    await asyncio.to_thread(keyboard.tap, "enter")
+                res = {"ok": True, "dry_run": dry_run, "method": "macos_quartz",
+                       "keycode": keyboard.parse("enter")[0][0]}
+                if dry_run:
+                    return {"ok": True, "kind": "hotkey", "action": act_raw, "result": res}
+            else:
+                res = await asyncio.to_thread(send_hotkey, act_raw, dry_run=dry_run)
             if res.get("ok"):
                 label = act_raw.replace("hotkey:", "").upper()
                 self.hud_state["focus"] = f"快捷键：{label}"
@@ -1532,6 +1559,30 @@ class HostBridgeService:
                 pass
         return res
 
+    async def save_pen_label(self, session_id: str, text: str) -> Dict[str, Any]:
+        if not isinstance(text, str) or not re.fullmatch(r"[A-Za-z0-9一-鿿]{0,8}", text):
+            return {"ok": False, "error": "请输入 1–8 个汉字、字母或数字"}
+        sess = self.gateway.primary_session()
+        if (not sess or sess.session_id != session_id or sess.pen_label is None
+                or len(self.gateway.sessions) != 1):
+            return {"ok": False, "error": "连接已变化，请确认当前的笔"}
+        if sess.label_result is not None:
+            return {"ok": False, "error": "正在保存标签"}
+        sess.label_request = uuid.uuid4().hex
+        sess.label_result = asyncio.get_running_loop().create_future()
+        try:
+            raw = encode_ndjson({"type": "set_pen_label", "request_id": sess.label_request, "label": text})
+            if not await asyncio.wait_for(sess.send_fn(raw), 1):
+                return {"ok": False, "error": "笔已断开"}
+            if await asyncio.wait_for(sess.label_result, 3) and sess.pen_label == text:
+                return {"ok": True, "label": text}
+            return {"ok": False, "error": "笔端保存失败"}
+        except (OSError, asyncio.TimeoutError):
+            return {"ok": False, "error": "没有收到笔的确认，请重试"}
+        finally:
+            sess.label_request = ""
+            sess.label_result = None
+
     async def handle_pen_message(self, sess: PenSession, msg: Dict[str, Any]) -> None:
         # Support optical mouse frames multiplexed over TCP (:8766) or Bluetooth RFCOMM!
         if msg.get("t") == "m" or msg.get("type") == "mouse":
@@ -1540,7 +1591,19 @@ class HostBridgeService:
 
         msg_type = str(msg.get("type", "")).strip()
 
+        if msg_type == "pen_label_saved":
+            future = sess.label_result
+            if future and not future.done() and msg.get("request_id") == sess.label_request:
+                ok = msg.get("ok") is True and isinstance(msg.get("label"), str)
+                if ok:
+                    sess.pen_label = msg["label"]
+                future.set_result(ok)
+            return
+
         if msg_type == "hello":
+            if isinstance(msg.get("pen_label"), str):
+                sess.pen_label = msg["pen_label"]
+                sess.pen_suffix = str(msg.get("pen_suffix", ""))[:4]
             sess.device = str(msg.get("device") or "TR205")
             if isinstance(msg.get("battery"), (int, float)):
                 sess.battery = max(0, min(100, int(msg["battery"])))
@@ -1603,6 +1666,54 @@ class HostBridgeService:
                 label = "写码光标输入" if new_mode == "code_input" else "智能体实时对话"
                 self.log_event(f"Wand switched mode -> {new_mode} ({label})")
                 await self.broadcast_console({"type": "status", "data": self.get_status_snapshot()})
+            return
+
+        if msg_type == "clear_chatgpt_draft":
+            if (sys.platform != "darwin" or self.dry_run_input or msg.get("dry_run_input")
+                    or sess is not self.gateway.primary_session() or sess.device != "TR205"):
+                return
+            from draft_control import draft_status
+            if not sess.session_key:
+                return
+            self.hud_state["focus"] = "正在检查输入框"
+            await self.push_hud_state_to_wand(speak_text="")
+            try:
+                result = await asyncio.to_thread(draft_status, clear=True)
+            except Exception as exc:
+                self.log_event(f"[draft] failed: {exc}")
+                result = "草稿未清空，请重试"
+            self.log_event(f"[draft] {result}")
+            self.hud_state["focus"] = result
+            await self.push_hud_state_to_wand(speak_text="")
+            return
+
+        if msg_type in ("mic_start", "mic_end"):
+            mic = getattr(self, "mic", None)
+            if mic is None:
+                self.log_event("[mic] Pen requested wireless mic but relay is not running")
+                return
+            peer = sess.peer.rsplit(":", 1)[0]
+            if not sess.session_key or self.gateway.primary_session() is not sess:
+                return
+            if msg_type == "mic_start":
+                rid = msg.get("recording_id")
+                if not isinstance(rid, str) or not re.fullmatch("[0-9]{1,20}", rid):
+                    return
+                audio_key = pairing.tag(sess.session_key, b"mic" + rid.encode("ascii"))
+                self.hud_state["status"] = "listening"
+                self.hud_state["focus"] = "无线话筒收音中..."
+                res = await asyncio.to_thread(mic.begin, peer, str(msg.get("app", "")), audio_key)
+            else:
+                res = await asyncio.to_thread(mic.end, peer)
+                self.hud_state["status"] = "idle"
+                self.hud_state["focus"] = "待命"
+            if res.get("warning") or res.get("error"):
+                self.hud_state["focus"] = res.get("warning") or res.get("error")
+            if not res.get("ok"):
+                self.hud_state["status"] = "idle"
+                self.log_event(f"[mic] {msg_type} failed: {res.get('error')}")
+            await self.push_hud_state_to_wand(speak_text="")
+            await self.broadcast_console({"type": "status", "data": self.get_status_snapshot()})
             return
 
         if msg_type == "ptt_start":
@@ -2706,6 +2817,26 @@ def create_app(
             "quota_label": svc.hud_state["quota_label"],
             "delivered": delivered,
         }
+
+    @app.post("/api/pen-label")
+    async def api_pen_label(data: Dict[str, Any]) -> Dict[str, Any]:
+        return await svc.save_pen_label(data.get("session_id"), data.get("label"))
+
+    @app.get("/api/mic")
+    async def api_mic_status() -> Dict[str, Any]:
+        mic = getattr(svc, "mic", None)
+        return mic.status() if mic else {"active": False, "error": "mic relay not running"}
+
+    @app.post("/api/mic/{action}")
+    async def api_mic_action(action: str) -> Dict[str, Any]:
+        mic = getattr(svc, "mic", None)
+        if mic is None:
+            return {"ok": False, "error": "mic relay not running"}
+        if action == "start":
+            return await asyncio.to_thread(mic.begin)
+        if action == "end":
+            return await asyncio.to_thread(mic.end)
+        return {"ok": False, "error": f"unknown action {action}"}
 
     @app.post("/api/tts")
     async def api_test_tts(body: TTSTestModel) -> Dict[str, Any]:

@@ -15,7 +15,7 @@ from typing import Any, Dict
 
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
-CONFIG_PATH = BASE_DIR / "config.json"
+CONFIG_PATH = Path(os.getenv("VIBEWAND_DATA_DIR") or BASE_DIR) / "config.json"
 QUOTA_PATH = Path.home() / ".gemini" / "vibewand_quota.json"
 
 DEFAULT_CONFIG: Dict[str, Any] = {

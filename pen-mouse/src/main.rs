@@ -23,6 +23,10 @@ use led::{CameraLed, SHUTDOWN_REQUESTED, install_signal_handlers};
 use transport::MouseUdpSender;
 use v4l2::{CameraOpenParams, V4l2Camera, fourcc_to_string};
 
+fn mouse_enabled() -> bool {
+    std::path::Path::new("/tmp/vibewand_mouse_enabled").is_dir()
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut cfg_path = MOUSE_CONFIG_PATH.to_string();
@@ -281,6 +285,13 @@ fn run_daemon(
 
         // 4. Advance gesture timers (e.g., Double-Tap Hold > 250ms -> Left Button Down `lb: 1`)
         let tick_ms = Instant::now().duration_since(boot_instant).as_millis() as u64;
+        // A mode switch while the tip is held must release any drag immediately.
+        if gesture.is_mouse_active() && !mouse_enabled() {
+            led.off();
+            cam_opt = None;
+            tracker.on_disengage();
+            gesture.force_reset(&mut pkt_buf);
+        }
         gesture.handle_tick(tick_ms, &cfg, &mut pkt_buf);
         flush_packets(&mut pkt_buf, &mut udp, verbose);
 
@@ -410,13 +421,16 @@ fn process_single_input(
     pkt_buf: &mut Vec<MousePacket>,
     verbose: bool,
 ) {
-    if stock_guard.should_yield_to_stock() {
+    // Power belongs to vibewandd. Release buttons even if the tip is raised.
+    if matches!(ev, RawInputEvent::Key { code: input::KEY_POWER, .. })
+        || !mouse_enabled() || stock_guard.should_yield_to_stock()
+    {
         if gesture.is_mouse_active() || cam_opt.is_some() || led.is_on() {
             led.off();
             *cam_opt = None;
             tracker.on_disengage();
-            gesture.force_reset(pkt_buf);
         }
+        gesture.force_reset(pkt_buf);
         return;
     }
 

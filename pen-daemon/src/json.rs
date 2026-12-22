@@ -68,6 +68,7 @@ impl JsonValue {
         }
     }
 
+    #[cfg(test)]
     pub fn get_array(&self, key: &str) -> Option<&[JsonValue]> {
         match self.get(key)? {
             JsonValue::Array(arr) => Some(arr.as_slice()),

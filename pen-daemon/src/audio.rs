@@ -2,6 +2,7 @@
 //! and strict 2-byte sample boundary alignment.
 
 use std::io::Read;
+use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -24,8 +25,9 @@ impl PttRecorder {
     pub fn start(
         recording_active: Arc<AtomicBool>,
         rms_tx: Sender<(f32, u64)>,
+        mic_sock: Option<(UdpSocket, crate::pairing::Key)>,
     ) -> Result<Self, String> {
-        let mut child = Command::new("arecord")
+        let child = Command::new("arecord")
             .args([
                 "-q",
                 "-D",
@@ -41,10 +43,19 @@ impl PttRecorder {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("spawn arecord failed: {}", e))?;
 
+        Self::start_reader(child, recording_active, rms_tx, mic_sock)
+    }
+
+    fn start_reader(
+        mut child: Child,
+        recording_active: Arc<AtomicBool>,
+        rms_tx: Sender<(f32, u64)>,
+        mic_sock: Option<(UdpSocket, crate::pairing::Key)>,
+    ) -> Result<Self, String> {
         let mut stdout = child
             .stdout
             .take()
@@ -55,17 +66,34 @@ impl PttRecorder {
 
         let reader_handle = thread::spawn(move || {
             let started = Instant::now();
-            let mut pcm_all = Vec::with_capacity(160_000); // ~5s initial capacity
+            let mut pcm_all = Vec::new();
             let mut window_buf = Vec::with_capacity(1664);
             let mut read_buf = [0u8; 1600]; // 50ms @ 16kHz S16_LE = 1600 bytes
+            // Wireless mic mode: stream raw PCM to host over UDP ("VWM2" + u32 LE seq + PCM)
+            let mut mic_seq: u32 = 0;
+            let mut mic_pkt: Vec<u8> = Vec::with_capacity(8 + 1600);
+            let read_len = if mic_sock.is_some() { 640 } else { 1600 }; // 20ms chunks when streaming
 
             loop {
-                match stdout.read(&mut read_buf) {
+                match stdout.read(&mut read_buf[..read_len]) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let remaining_cap = MAX_PCM_BYTES.saturating_sub(pcm_all.len());
-                        let take = n.min(remaining_cap);
-                        if take > 0 {
+                        if let Some((sock,key)) = mic_sock.as_ref() {
+                            mic_pkt.clear();
+                            mic_pkt.extend_from_slice(b"VWM2");
+                            mic_pkt.extend_from_slice(&mic_seq.to_le_bytes());
+                            mic_pkt.extend_from_slice(&read_buf[..n]);
+                            mic_pkt.extend(crate::pairing::tag(key, &[&mic_pkt]));
+                            if let Err(err) = sock.send(&mic_pkt) {
+                                if mic_seq % 50 == 0 {
+                                    eprintln!("[mic] UDP send failed: {err}");
+                                }
+                            }
+                            mic_seq = mic_seq.wrapping_add(1);
+                        }
+                        // Wireless audio has already been sent. Only local PTT needs a WAV.
+                        if mic_sock.is_none() {
+                            let take = n.min(MAX_PCM_BYTES - pcm_all.len());
                             pcm_all.extend_from_slice(&read_buf[..take]);
                         }
                         window_buf.extend_from_slice(&read_buf[..n]);
@@ -102,6 +130,10 @@ impl PttRecorder {
         })
     }
 
+    pub fn finished(&self) -> bool {
+        self.reader_handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+
     /// Stop `arecord`, join PCM reader, and return 44-byte WAV if utterance >= 160ms.
     pub fn stop(mut self) -> Option<Vec<u8>> {
         self.recording_active.store(false, Ordering::Relaxed);
@@ -123,5 +155,27 @@ impl PttRecorder {
             return None;
         }
         Some(wrap_wav_s16le_16k(&pcm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_wireless_reader_past_one_minute() {
+        // Feed 75 seconds of synthetic PCM at file speed, without an audio device.
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let child = Command::new("dd").args(["if=/dev/zero", "bs=32000", "count=75"])
+            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let (rms, ticks) = std::sync::mpsc::channel();
+        let mut rec = PttRecorder::start_reader(child, Arc::new(AtomicBool::new(true)),
+            rms, Some((tx, [7;32]))).unwrap();
+        let pcm = rec.reader_handle.take().unwrap().join().unwrap();
+        assert!(rec.child.wait().unwrap().success());
+        assert!(pcm.is_empty());
+        assert!(ticks.try_iter().count() > 1000);
     }
 }

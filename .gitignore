@@ -25,3 +25,19 @@ agy-plugin/blender/renders/
 # User generated root launchers
 START_VIBE_WAND.bat
 *.tmp
+
+host-bridge/.draft-pair
+dist/
+.orig/
+
+# Local pairing, generated certificates, and personal settings
+.wand-pair*
+.wand-host
+.draft-pair*
+sogou-revival/certs/
+*.key
+*.p12
+*.pfx
+.DS_Store
+.env
+*.orig/

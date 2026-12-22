@@ -6,7 +6,7 @@ Triple-Channel NDJSON Gateway for Vibe Coding Wand Host Bridge.
 1. TCP Server (0.0.0.0:8766) with 16MB StreamReader line limit (handles long Base64 WAV ptt_audio!)
    - Supports USB adb reverse (127.0.0.1), Windows Hotspot (192.168.137.1), and Wi-Fi LAN.
 2. UDP Auto-Discovery Responder (0.0.0.0:8767)
-   - Replies {"magic":"VIBEWAND_HOST","port":8766} immediately to {"magic":"VIBEWAND_DISCOVER"}.
+   - Only answers an authenticated probe.
 3. Windows Native Bluetooth RFCOMM Client / Reconnector
    - socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM) Channel 1
    - Automatically connects & exchanges identical NDJSON lines when Wi-Fi/USB is disconnected!
@@ -15,6 +15,7 @@ Triple-Channel NDJSON Gateway for Vibe Coding Wand Host Bridge.
 from __future__ import annotations
 
 import asyncio
+import pairing
 import json
 import queue
 import re
@@ -82,10 +83,15 @@ class PenSession:
     bt_mac: str = ""
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
+    pen_label: Optional[str] = None
+    pen_suffix: str = ""
+    label_request: str = ""
+    session_key: bytes = field(default=b"", repr=False)
+    label_result: Optional[asyncio.Future] = None
 
 
 class UDPDiscoveryProtocol(asyncio.DatagramProtocol):
-    """Responds to {"magic":"VIBEWAND_DISCOVER"} with {"magic":"VIBEWAND_HOST","port":8766}."""
+    """Reply only to the bound pen."""
 
     def __init__(self, tcp_port: int, on_event: Optional[Callable[[str], None]] = None) -> None:
         self.tcp_port = tcp_port
@@ -102,50 +108,9 @@ class UDPDiscoveryProtocol(asyncio.DatagramProtocol):
                 pass
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        try:
-            text = data.decode("utf-8", errors="ignore").strip()
-            if not text:
-                return
-            is_discover = False
-            if "VIBEWAND_DISCOVER" in text:
-                try:
-                    obj = json.loads(text)
-                    is_discover = obj.get("magic") == "VIBEWAND_DISCOVER"
-                except Exception:
-                    is_discover = True
-            if is_discover and self.transport is not None:
-                reply = json.dumps(
-                    {"magic": "VIBEWAND_HOST", "port": self.tcp_port},
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                self.transport.sendto(reply, addr)
-                if self.on_event:
-                    self.on_event(f"UDP discovery from {addr[0]}:{addr[1]} -> replied port {self.tcp_port}")
-        except Exception:
-            pass
-
-
-class UDPMouseProtocol(asyncio.DatagramProtocol):
-    """
-    Ultra-low-latency UDP 0.0.0.0:8768 optical pen mouse receiver for @pen-mouse:
-    {"t":"m","active":true,"dx":int,"dy":int,"lb":0|1|-1,"rb":0|1|-1,"click":"left|right|","wheel":int}
-    """
-
-    def __init__(self, on_mouse_packet: Callable[[Dict[str, Any], str], None]) -> None:
-        self.on_mouse_packet = on_mouse_packet
-
-    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        try:
-            # Support single JSON or newline-batched JSON datagrams
-            for line in data.decode("utf-8", errors="ignore").splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                pkt = json.loads(s)
-                if isinstance(pkt, dict) and (pkt.get("t") == "m" or pkt.get("type") == "mouse"):
-                    self.on_mouse_packet(pkt, f"udp:{addr[0]}")
-        except Exception:
-            pass
+        reply = pairing.discovery(data, self.tcp_port)
+        if reply and self.transport:
+            self.transport.sendto(reply, addr)
 
 
 class WandTransportGateway:
@@ -172,7 +137,6 @@ class WandTransportGateway:
         self.usb_host_port: int = 0
         self.port_warnings: list[str] = []
         self._udp_transport: Optional[asyncio.DatagramTransport] = None
-        self._mouse_udp_transport: Optional[asyncio.DatagramTransport] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._running = False
 
@@ -372,8 +336,6 @@ class WandTransportGateway:
         t_port = int(tcp_port if tcp_port is not None else self.config.get("tcp_port", 8766))
         u_host = udp_host or str(self.config.get("udp_host", "0.0.0.0"))
         u_port = int(udp_port if udp_port is not None else self.config.get("udp_port", 8767))
-        m_host = mouse_udp_host or str(self.config.get("mouse_udp_host", "0.0.0.0"))
-        m_port = int(mouse_udp_port if mouse_udp_port is not None else self.config.get("mouse_udp_port", 8768))
 
         # 0. Detect foreign program already listening on 127.0.0.1:<t_port> (would hijack adb reverse loopback)
         self.port_warnings.clear()
@@ -437,17 +399,6 @@ class WandTransportGateway:
         except Exception as exc:
             self._log(f"UDP discovery bind warning ({u_host}:{u_port}): {exc}")
 
-        # 2b. Start Ultra-Low-Latency Optical Pen Mouse UDP Receiver (:8768)
-        if self.on_mouse_packet is not None:
-            try:
-                m_transport, _m_proto = await self._loop.create_datagram_endpoint(
-                    lambda: UDPMouseProtocol(self.on_mouse_packet),
-                    local_addr=(m_host, m_port),
-                )
-                self._mouse_udp_transport = m_transport  # type: ignore[assignment]
-            except Exception as exc:
-                self._log(f"UDP mouse receiver bind warning ({m_host}:{m_port}): {exc}")
-
         # 3. Start Windows Native Bluetooth RFCOMM Reconnector Thread
         self._bt_stop_evt.clear()
         self._bt_wake_evt.clear()
@@ -469,10 +420,6 @@ class WandTransportGateway:
             except Exception:
                 pass
         self.sessions.clear()
-
-        if self._mouse_udp_transport is not None:
-            self._mouse_udp_transport.close()
-            self._mouse_udp_transport = None
 
         if self._udp_transport is not None:
             self._udp_transport.close()
@@ -519,13 +466,22 @@ class WandTransportGateway:
         peer_port = int(peer_info[1]) if (peer_info and len(peer_info) > 1) else 0
         peer_str = f"{peer_ip}:{peer_port}"
 
+        pair = pairing.load()
+        try:
+            if not pair:
+                raise PermissionError()
+            session_key = await asyncio.wait_for(pairing.authenticate(pair, reader, writer), 3)
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+
         # Infer default transport from peer IP (127.0.0.1 == USB adb reverse!)
         inferred_transport = "usb" if peer_ip in ("127.0.0.1", "::1") else "wifi"
         session_id = f"tcp-{uuid.uuid4().hex[:8]}"
         write_lock = asyncio.Lock()
 
         async def _tcp_send(raw: bytes) -> bool:
-            if writer.is_closing():
+            if writer.is_closing() or pair != pairing.load():
                 return False
             async with write_lock:
                 try:
@@ -547,15 +503,26 @@ class WandTransportGateway:
             peer=peer_str,
             send_fn=_tcp_send,
             close_fn=_tcp_close,
+            session_key=session_key,
         )
+        for old in list(self.sessions.values()):
+            self.sessions.pop(old.session_id, None)
+            old.close_fn()
         self.sessions[session_id] = sess
+        async def monitor_binding():
+            while self.sessions.get(session_id) is sess:
+                await asyncio.sleep(1)
+                if pair != pairing.load():
+                    _tcp_close()
+                    return
+        monitor = asyncio.create_task(monitor_binding())
         self._log(f"Pen TCP connected ({inferred_transport.upper()}) from {peer_str}")
         await self.on_session_change()
 
         try:
             while self._running:
                 line = await reader.readline()
-                if not line:
+                if not line or self.sessions.get(session_id) is not sess or pair != pairing.load():
                     break
                 sess.last_seen = time.time()
                 text = line.decode("utf-8", errors="replace").strip()
@@ -582,6 +549,7 @@ class WandTransportGateway:
         except Exception as exc:
             self._log(f"TCP client {peer_str} error: {exc}")
         finally:
+            monitor.cancel()
             self.sessions.pop(session_id, None)
             _tcp_close()
             self._log(f"Pen TCP disconnected: {peer_str}")
@@ -626,6 +594,10 @@ class WandTransportGateway:
                 sock = socket.socket(af_bt, socket.SOCK_STREAM, proto_rfcomm)
                 sock.settimeout(6.0)
                 sock.connect((bt_mac, bt_channel))
+                pair = pairing.load()
+                session_key = pairing.authenticate_bt(pair, sock)
+                if self.sessions:
+                    raise ConnectionError("Already connected")
                 sock.settimeout(1.0)
                 backoff = 2.0
                 self._bt_active_mac = bt_mac
@@ -641,6 +613,8 @@ class WandTransportGateway:
                             pass
 
                 async def _bt_send(raw: bytes) -> bool:
+                    if pair != pairing.load():
+                        return False
                     send_q.put(raw)
                     return True
 
@@ -650,6 +624,7 @@ class WandTransportGateway:
                     peer=f"bt://{bt_mac}:{bt_channel}",
                     send_fn=_bt_send,
                     close_fn=_close_bt,
+                    session_key=session_key,
                     bt_mac=bt_mac,
                 )
 
@@ -677,11 +652,11 @@ class WandTransportGateway:
 
                 recv_buf = bytearray()
                 while not self._bt_stop_evt.is_set():
-                    if not bool(self.config.get("bt_enabled", True)):
+                    if pair != pairing.load() or not bool(self.config.get("bt_enabled", True)):
                         break
                     try:
                         chunk = sock.recv(65536)
-                        if not chunk:
+                        if not chunk or pair != pairing.load():
                             break
                         recv_buf.extend(chunk)
                         if len(recv_buf) > STREAM_LINE_LIMIT:

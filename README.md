@@ -1,135 +1,49 @@
-<p align="center">
-  <img src="./docs/images/cover.png" alt="Vibe Coding Wand 3D 样机封面" width="100%" />
-</p>
+# VibeWand 1.3.3 · Mac 无线听写与笔鼠
 
+将搜狗糖猫词典笔 S10（TR205）用作 Mac 的无线麦克风和光学笔鼠。适用于 **Apple 芯片 Mac、macOS 14 及以上**。本项目基于 [DocWorkBox/vibe-coding-wand](https://github.com/DocWorkBox/vibe-coding-wand/tree/f41acacaee70bcbc13d2079abcacf71ad161918c)，保留上游 [MIT 许可证](LICENSE)。
 
-https://github.com/user-attachments/assets/1e332682-6df7-4229-b6f7-7ea5f9bf791d
+[下载 Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/VibeWand-Mac.dmg) · [独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/TR205-USB.zip) · [版本说明与校验值](https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.3)
 
+## 第一次使用
 
-# Vibe Coding Wand · 搜狗糖猫词典笔 S10 (`TR205`) 极客改造开源套件
+1. 安装 [BlackHole 2ch](https://existential.audio/blackhole/)，退出旧版应用和独立语音桥。
+2. 打开 DMG，将 VibeWand 拖入「应用程序」。本版本采用本地签名，未经 Apple 公证，macOS 可能拦截首次打开。请先核对下载来源和 SHA-256。
+3. 打开 VibeWand，按系统提示为它开启辅助功能和本地网络访问。目标听写应用需要麦克风权限。更新后若无法触发按键，请复查辅助功能授权。
+4. 只连接一支已开启 ADB 的 TR205。点击「检查 USB」和「绑定或更新」，等待自动重启。DMG 已包含笔端安装工具，无需另下 ZIP。刷写期间请保持供电。
+5. 在笔上上滑打开设置，连接 Mac 所在的可信 Wi-Fi，选择话筒和听写应用。点击目标输入框后再开始说话。
 
-> 将已停服的 **搜狗糖猫词典笔 S10 (`TR205` / `TMOS 1.5.1` / `RK3326 aarch64`)** **100% 零侵入原厂分区**地改造成 **Antigravity 无线 Vibe Coding 语音魔棒 + 120fps 光学笔鼠 + 桌宠「小反 Agy」HUD**；支持 2 秒一键切回原厂查词模式，并可在本地复活原厂已停服的「问百科（AI问答）」与「对话翻译」。  
-> 现已同时支持 **Windows 10/11** 与 **macOS (Apple Silicon / Intel)**，并内置一键引导部署 Skill！
+每台 Mac 只绑定一支笔。重新安装会替换双方原有绑定。笔通过子网广播和 Bonjour 寻找已配对的 Mac，不需要固定 IP。网络须允许设备互访，配对提供身份校验，音频传输未加密。
 
----
+## 听写按键
 
-## 实机 3D 样机与功能界面一览
+| 应用 | 音量＋操作 | 开始 | 停止 |
+| --- | --- | --- | --- |
+| ChatGPT | 按住说话，松开结束 | ⇧⌘D | Esc |
+| Gemini | 按住说话，松开结束 | ⌘D | ⌘D |
+| Antigravity | 按住说话，松开结束 | ⌃M | ⌃M |
+| Skydive | 点一下开始，再点一下停止 | ⌘D | ⇧⌘. |
 
-> 下图基于自研高精 **Blender Cycles TR205 硬件 3D 样机** 与实机 `170×320` QtQuick OLED HUD 像素级合成，真实还原无线语音写码、充电动效、光学笔鼠与 1:1 同步审批体验。
+Skydive 松开后会继续收音。Skydive 和 Antigravity 可在宿主应用中使用，操作时请保持目标窗口和标签页在前台。音量−发送回车。亮屏短按电源键可在 ChatGPT 模式清空当前草稿。
 
-<p align="center">
-  <img src="./docs/images/ui_showcase_core.png" alt="语音写码、120fps 光学笔鼠与 PC 端 1:1 审批样机展示" width="100%" />
-</p>
+在设置中切换笔鼠模式，音量＋和音量−对应左键和右键。Mac 端可设置笔的标签。闲置 10 秒关闭背光，使用电池时闲置 5 分钟深睡，按电源键或按压笔尖唤醒。
 
-<p align="center">
-  <img src="./docs/images/ui_showcase_hud.png" alt="多模型实时额度、对话切换与 TR205 硬件微距" width="100%" />
-</p>
+详见[快速开始](packaging/快速开始.txt)与[刷写和恢复说明](packaging/pen/使用说明.txt)。本分支使用独立配对协议，请使用同一版本的 Mac 和笔端安装包。上游的旧版刷写脚本不执行本版 USB 配对。
 
----
+## 从源码构建
 
-## 核心特性与系统架构
+构建在 Apple 芯片 Mac 上进行。需要 Xcode 命令行工具、python.org 的 Python 3.12 Framework、Rust 和 rustup。准备好以下目录后运行打包脚本。
 
-<p align="center">
-  <img src="./docs/images/feature_architecture.png" alt="Vibe Coding Wand 四层解耦架构图" width="100%" />
-</p>
+- 将 macOS Android SDK Platform Tools 解压到 `tools/platform-tools/`，包括 `adb` 和 `NOTICE.txt`。
+- 将 [SenseVoice 模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2) 解压到 `host-bridge/models/sensevoice/`，使该目录直接包含 `model.int8.onnx`、`tokens.txt`、`LICENSE` 和 `README.md`。
+- 在项目根目录建立专用虚拟环境。打包程序会复制该环境的 Python 依赖，请勿混入个人配置。
 
-1. **零侵入双系统 + 真实 ADB 一键解锁（2 秒无损还原）**：
-   - 不拆机、不短接 MaskROM、不改动 `/oem` 与根分区；通过词典笔 **「设置 → 关于本机 → 连续点击序列号 → 通用密码 `741258963`」** 即可打开 `Root ADB`（`PID_0001` → `PID_0011`），利用原厂 `/oem/bin/sg_launch.sh` 预留钩子 `/userdata/system/dicpen` 挂载启动 `/userdata/vibewand/`；
-   - 随时运行 `flash_pen.ps1 -UninstallHook`（Windows）或 `bash ./scripts/flash_pen.sh --uninstall-hook`（macOS）即可恢复 100% 纯原厂。
-2. **零 API Key 直连 Antigravity（~50ms 本地语音 + 1:1 同步审批）**：
-   - **音量+** 按住写码：本地 `SenseVoiceSmall (int8)` 流式识别，安全注入焦点窗口；
-   - **音量-** 两种模式：一键切换为「Agent 对话 + 语音回复」或控制 Antigravity 原生 **Voice Mode 连续实时语音**；
-   - **PC 端真实审批 1:1 同步**：完全遵循 Antigravity 原生 **Turbo / Ask** 策略——不再由 Hook 擅自弹出虚假审批；Windows 下仅当 PC 端真实弹出 `Allow / Reject` 卡片时才 1:1 镜像到笔端，笔端点击即驱动 PC 端按钮，PC 端处理后笔端自动消隐；
-   - **6 页循环滑屏 HUD + 充电态动效**：全览 / 桌宠小反 / 多模型额度 / 对话切换 / 统计 / 设置，插拔电源 `1 秒` 内亮绿充电；
-   - **120fps 光学笔鼠**：压住笔尖激活 `OV7251` 光学追踪，支持双戳左键/拖拽、右键与触控屏滚轮。
-3. **跨平台支持矩阵（Windows & macOS）**：
-
-| 能力模块 | Windows 10 / 11 | macOS (Apple Silicon / Intel) |
-| :--- | :--- | :--- |
-| 笔端固件 (`vibewandd` / `penmoused` / `Main.qml`) | ✅ 完整支持 (`scripts/*.ps1`) | ✅ 完整支持 (`scripts/*.sh`) |
-| 本地 `SenseVoice` 语音写码 & Agent 对话 | ✅ `Win32 SendInput` + `Per-Monitor DPI v2` | ✅ `pbcopy` + `osascript` (需辅助功能 / macOS 27+「设备控制和数据访问」权限) |
-| 120fps 光学笔鼠 (`OV7251`) | ✅ `Win32 SendInput` 相对位移 | ✅ `CoreGraphics CGEvent` Retina 点位移 |
-| 多分辨率 / 高分屏焦点保护 | ✅ `4K` / `2K` / `1080p` / 多屏负数坐标 | ✅ CoreGraphics 逻辑点自适应 |
-| 无线连接通道 | ✅ Wi-Fi 局域网自动发现 + **Win32 经典蓝牙 SPP** | ✅ **Wi-Fi 局域网自动发现主力直连** |
-| PC 端审批 1:1 镜像 & Voice Mode 音频推流 | ✅ Win32 UIA 1:1 同步 + WASAPI Loopback | ⚠️ 由 macOS Antigravity 原生界面处理 |
-| Antigravity 侧边栏 3D 控制台 & Skill 引导 | ✅ 完整支持 | ✅ 完整支持 |
-
----
-
-## 按键定义与人体工学手势图解
-
-<p align="center">
-  <img src="./docs/images/feature_hardware_keys.png" alt="TR205 实体按键与手势定义图解" width="100%" />
-</p>
-
----
-
-## 快速安装（Windows / macOS 均支持）
-
-<p align="center">
-  <img src="./docs/images/feature_quickstart.png" alt="5 步极速部署流程与双平台对比" width="100%" />
-</p>
-
-### 方式一：配合附加 Skill 让 Antigravity 全程引导安装（推荐）
-1. 将本仓库中的 [skills/vibe-coding-wand-setup](./skills/vibe-coding-wand-setup) 复制到你的 Antigravity 全局技能目录 `~/.gemini/config/skills/`（Windows 与 macOS 路径相同，或放入工作区 `.agents/skills/`）；
-2. 新建对话对 Antigravity 说：**「帮我按照 vibe-coding-wand-setup 把我的搜狗糖猫 S10 词典笔改造成 Vibe Coding 魔棒」**，Agent 会自动识别你的系统（Windows/macOS），带你输入通用工程密码 **`741258963`** 开启 ADB、提取原厂备份、刷入固件并完成联调。
-
-### 方式二：手动 5 步终端一键部署
-
-#### Windows PowerShell
-```powershell
-# 1. 输入通用密码 741258963 开启词典笔 ADB 并探测设备（详见 docs\ADB_UNLOCK_GUIDE.md）
-powershell -ExecutionPolicy Bypass -File .\scripts\check_adb.ps1
-
-# 2. 【必做】全量备份你的这支词典笔原厂分区与配置（生成 backups\SHA256SUMS.txt）
-powershell -ExecutionPolicy Bypass -File .\scripts\backup_factory.ps1
-
-# 3. 推送预编译 Rust 固件 + QtQuick HUD + 双系统启动钩子
-powershell -ExecutionPolicy Bypass -File .\scripts\flash_pen.ps1
-
-# 4. 安装 Host Bridge 依赖、下载 SenseVoice 模型、构建并部署 Antigravity 插件
-powershell -ExecutionPolicy Bypass -File .\scripts\install_pc.ps1
-
-# 5. 分辨率/DPI & 端到端状态验真
-powershell -ExecutionPolicy Bypass -File .\scripts\verify_e2e.ps1
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r host-bridge/requirements.txt
+rustup target add aarch64-unknown-linux-musl
+cargo fetch --locked --manifest-path pen-daemon/Cargo.toml
+cargo fetch --locked --manifest-path pen-mouse/Cargo.toml
+bash packaging/release.sh --runtime
 ```
 
-#### macOS Terminal (`zsh` / `bash`)
-```bash
-# 1. 输入通用密码 741258963 开启词典笔 ADB 并探测设备
-bash ./scripts/check_adb.sh
-
-# 2. 【必做】全量备份原厂分区与配置（生成 backups/SHA256SUMS.txt）
-bash ./scripts/backup_factory.sh
-
-# 3. 推送预编译固件与 HUD
-bash ./scripts/flash_pen.sh
-
-# 4. 安装 Host Bridge 依赖、下载 SenseVoice 模型、生成 START_VIBE_WAND.command 并部署插件
-bash ./scripts/install_mac.sh
-
-# 5. 一键跳转「辅助功能 / 设备控制和数据访问（macOS 27+）」，点左下角 + 仅添加当前宿主页（如 /Applications/Antigravity.app）后验真
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-bash ./scripts/verify_e2e.sh
-```
-
----
-
-## 目录结构
-
-| 目录 / 文件 | 说明 |
-| :--- | :--- |
-| `skills/vibe-coding-wand-setup/` | 面向普通用户的跨平台 Antigravity 引导安装 Skill（含分步流程、按键表、排障手册） |
-| `scripts/` | Windows (`*.ps1`) 与 macOS (`*.sh`) 探测/备份/刷写/安装/验真脚本 + `audit_oss_clean.py` |
-| `prebuilt/aarch64-musl/` | 已编译校验的静态 ARM64 二进制 `vibewandd`、`penmoused` 及 `SHA256SUMS.txt` |
-| `pen-daemon/` & `pen-mouse/` | 纯 Rust `std` 笔端守护进程与 `OV7251` 120fps 光学鼠标源码 |
-| `pen-ui/` & `pen-scripts/` | `320×170` QtQuick 2.7 (`Main.qml` / `PetAvatar.qml`) 与无损双系统启动脚本 `dicpen` |
-| `host-bridge/` | 跨平台守护服务（FastAPI + SenseVoice INT8 + Edge-TTS + Windows DPI v2 / UIA 1:1 审批同步 + macOS `pbcopy/osascript/CoreGraphics`） |
-| `agy-hooks/` & `agy-plugin/` | 生命周期 Hooks、订阅额度追踪与 Antigravity SEP-1865 3D 侧边栏插件源码 |
-| `sogou-revival/` | 搜狗停服协议逆向报告 [PROTOCOL_REPORT.md](./sogou-revival/PROTOCOL_REPORT.md) 与本地复活网关 |
-| `docs/` | [ADB_UNLOCK_GUIDE.md](./docs/ADB_UNLOCK_GUIDE.md)、[RESTORE_GUIDE.md](./docs/RESTORE_GUIDE.md)、[MULTI_RESOLUTION_DPI.md](./docs/MULTI_RESOLUTION_DPI.md) |
-
----
-
-## 开源许可
-本项目源码采用 [MIT License](./LICENSE) 开源；附带的搜狗词典笔原厂交互与停服复活仅限个人自有设备学习与研究恢复。请勿提交个人设备产生的 `backups/` 镜像、`host-bridge/config.json` 或 API 密钥至公开仓库。
+安装包和 SHA-256 清单位于 `dist/`。配对信息仅在用户绑定时生成，不应提交到仓库。

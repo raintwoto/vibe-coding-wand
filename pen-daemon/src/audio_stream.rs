@@ -1,12 +1,7 @@
 //! Shared low-latency real-time audio stream player (16kHz mono S16_LE PCM).
-//! Accepts packets from BOTH:
-//!   1. Wi-Fi UDP `0.0.0.0:8769` (20ms raw PCM packets)
-//!   2. Control channel `pcm_chunk` over Bluetooth RFCOMM / TCP (`handle.push_pcm(...)`)
-//! Both feed a single lazy persistent `aplay -q -D default -r 16000 -c 1 -f S16_LE -t raw` pipe
-//! with shared `AtomicU8` volume scaling, PTT recording preemption, RMS mascot animation, and 1.5s idle release.
+//! PCM arrives over the paired RFCOMM/TCP channel only.
 
-use std::io::{ErrorKind, Write};
-use std::net::UdpSocket;
+use std::io::Write;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -17,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::codec::compute_rms_level;
 use crate::tts::volume_gain;
 
-pub const AUDIO_STREAM_BIND_ADDR: &str = "0.0.0.0:8769";
+
 const IDLE_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 const SPEAKING_HOLD_TIMEOUT: Duration = Duration::from_millis(280);
 const SPEAKING_RMS_THRESHOLD: f32 = 0.06;
@@ -28,7 +23,7 @@ pub struct AudioStreamHandle {
 }
 
 impl AudioStreamHandle {
-    /// Enqueue a raw 16kHz mono S16_LE PCM chunk from UDP, Bluetooth RFCOMM, or TCP.
+    /// Enqueue a raw 16kHz mono S16_LE PCM chunk from Bluetooth RFCOMM, or TCP.
     pub fn push_pcm(&self, pcm: Vec<u8>) {
         if pcm.len() >= 2 {
             let _ = self.tx.send(pcm);
@@ -107,7 +102,7 @@ fn close_pipe(slot: &mut Option<AplayPipe>) {
     }
 }
 
-/// Start the shared real-time PCM player + UDP `:8769` listener and return a handle
+/// Start the shared real-time PCM player and return a handle
 /// for pushing Bluetooth RFCOMM / TCP `pcm_chunk` frames into the exact same pipeline.
 pub fn start_audio_stream(
     recording_active: Arc<AtomicBool>,
@@ -130,7 +125,12 @@ pub fn start_audio_stream(
             let mut last_voice_at = Instant::now() - SPEAKING_HOLD_TIMEOUT;
 
             while !stop.load(Ordering::Relaxed) {
-                match rx.recv_timeout(Duration::from_millis(200)) {
+                let timeout = if pipe.is_some() || speaking.load(Ordering::Relaxed) {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_secs(2)
+                };
+                match rx.recv_timeout(timeout) {
                     Ok(raw) => {
                         let cur_vol = vol.load(Ordering::Relaxed).min(100);
                         if rec.load(Ordering::Relaxed) || cur_vol == 0 {
@@ -181,54 +181,6 @@ pub fn start_audio_stream(
 
             close_pipe(&mut pipe);
             speaking.store(false, Ordering::Relaxed);
-        });
-    }
-
-    // 2. UDP `:8769` producer thread feeding the shared handle
-    {
-        let udp_handle = handle.clone();
-        let stop = stop_flag;
-        thread::spawn(move || {
-            let sock = loop {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                match UdpSocket::bind(AUDIO_STREAM_BIND_ADDR) {
-                    Ok(s) => {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
-                        eprintln!(
-                            "[audio-stream] Listening for 16kHz S16_LE PCM on udp://{}",
-                            AUDIO_STREAM_BIND_ADDR
-                        );
-                        break s;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[audio-stream] Bind {} failed: {}, retrying in 2s...",
-                            AUDIO_STREAM_BIND_ADDR, e
-                        );
-                        thread::sleep(Duration::from_secs(2));
-                    }
-                }
-            };
-
-            let mut buf = [0u8; 8192];
-            while !stop.load(Ordering::Relaxed) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, _src)) if n >= 2 => {
-                        udp_handle.push_pcm(buf[..n].to_vec());
-                    }
-                    Ok(_) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
         });
     }
 

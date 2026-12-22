@@ -7,20 +7,16 @@
 //!      - Quick release (`<= 250ms`): emits `click: "left"`.
 //!      - Hold second press `> 250ms` (or drag): emits `lb: 1` (Left Button Down) for dragging,
 //!        and emits `lb: -1` (Left Button Up) when pen tip releases!
-//!    - **Stylus Side `Vol+ (115)` while pen tip pressed**:
-//!      - Press `Vol+` -> `lb: 1`, Release `Vol+` -> `lb: -1` (zero-jitter click & box-select drag!).
-//! 3. **Right Click (Dual Coexisting Modes)**:
-//!    - **Short press `Power (116)`** while in mouse mode OR within `800ms` after pen-tip lift -> `click: "right"`.
-//!    - **Short press Side `Vol- (114)`** while in mouse mode -> `click: "right"`.
+//!    - Side buttons work with the tip raised or pressed.
+//! 3. Vol+ controls left and Vol- controls right. Power only switches modes.
 //! 4. **Touchscreen Scroll Wheel (`event1`)**:
 //!    - Finger slide on touchscreen while pen tip pressed -> emits `wheel` notches!
 
 use crate::config::{MouseConfig, MousePacket};
-use crate::input::{KEY_CAMERA, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP, RawInputEvent};
+use crate::input::{KEY_CAMERA, KEY_VOLUMEDOWN, KEY_VOLUMEUP, RawInputEvent};
 
 const MAX_FIRST_TAP_MS: u64 = 300;
 const MAX_FIRST_TAP_TRAVEL_PX: i32 = 22;
-const SHORT_CLICK_MAX_MS: u64 = 700;
 const TIP_DEBOUNCE_MS: u64 = 12;
 
 pub struct GestureEngine {
@@ -37,12 +33,8 @@ pub struct GestureEngine {
     /// True once Press #2 crossed `drag_hold_ms` (250ms) and emitted `lb: 1`.
     tip_drag_locked: bool,
 
-    /// Side button states (`Vol+ = 115`, `Vol- = 114`) & `Power = 116`.
-    vol_up_phys_down: bool,
-    vol_down_phys_down: bool,
     side_lb_active: bool,
-    voldown_rc_armed_ms: Option<u64>,
-    power_rc_armed_ms: Option<u64>,
+    side_rb_active: bool,
 
     /// Touchscreen scroll accumulator while `tip_down == true`.
     scroll_accum_px: i32,
@@ -65,11 +57,8 @@ impl GestureEngine {
             first_tap_up_ms: None,
             in_second_tap: false,
             tip_drag_locked: false,
-            vol_up_phys_down: false,
-            vol_down_phys_down: false,
             side_lb_active: false,
-            voldown_rc_armed_ms: None,
-            power_rc_armed_ms: None,
+            side_rb_active: false,
             scroll_accum_px: 0,
         }
     }
@@ -86,11 +75,13 @@ impl GestureEngine {
     pub fn force_reset(&mut self, out: &mut Vec<MousePacket>) {
         let need_lb_up = self.tip_drag_locked || self.side_lb_active;
         let was_active = self.tip_down;
+        let need_rb_up = self.side_rb_active;
         *self = Self::new();
-        if was_active || need_lb_up {
+        if was_active || need_lb_up || need_rb_up {
             out.push(MousePacket {
                 active: false,
                 lb: if need_lb_up { -1 } else { 0 },
+                rb: if need_rb_up { -1 } else { 0 },
                 ..MousePacket::default()
             });
         }
@@ -106,9 +97,8 @@ impl GestureEngine {
         match ev {
             RawInputEvent::Key { code, pressed } => match code {
                 KEY_CAMERA => self.on_pen_tip(pressed, now_ms, cfg, out),
-                KEY_VOLUMEUP => self.on_vol_up(pressed, out),
-                KEY_VOLUMEDOWN => self.on_vol_down(pressed, now_ms, out),
-                KEY_POWER => self.on_power_key(pressed, now_ms, cfg, out),
+                KEY_VOLUMEUP => self.side_button(true, pressed, out),
+                KEY_VOLUMEDOWN => self.side_button(false, pressed, out),
                 _ => {}
             },
             RawInputEvent::TouchDelta { dx, dy } => {
@@ -278,78 +268,21 @@ impl GestureEngine {
         }
     }
 
-    fn on_vol_up(&mut self, pressed: bool, out: &mut Vec<MousePacket>) {
-        self.vol_up_phys_down = pressed;
-        if pressed {
-            // Cancel any armed Vol- right click if user presses both Vol+ & Vol- together
-            self.voldown_rc_armed_ms = None;
-            if self.tip_down && !self.side_lb_active {
-                self.side_lb_active = true;
-                // Cancel double-tap candidate so side-button click doesn't double-fire
-                self.in_second_tap = false;
-                self.first_tap_up_ms = None;
-                out.push(MousePacket {
-                    active: true,
-                    lb: 1,
-                    ..MousePacket::default()
-                });
-            }
-        } else if self.side_lb_active {
-            // Always release `lb: -1` even if pen tip lifted slightly before finger left Vol+!
-            self.side_lb_active = false;
-            out.push(MousePacket {
-                active: self.tip_down,
-                lb: -1,
-                ..MousePacket::default()
-            });
-        }
-    }
-
-    fn on_vol_down(&mut self, pressed: bool, now_ms: u64, out: &mut Vec<MousePacket>) {
-        self.vol_down_phys_down = pressed;
-        if pressed {
-            if self.tip_down && !self.vol_up_phys_down {
-                self.voldown_rc_armed_ms = Some(now_ms);
-            } else {
-                self.voldown_rc_armed_ms = None;
-            }
-        } else if let Some(t_down) = self.voldown_rc_armed_ms.take() {
-            if !self.vol_up_phys_down && now_ms.saturating_sub(t_down) <= SHORT_CLICK_MAX_MS {
-                out.push(MousePacket {
-                    active: self.tip_down,
-                    click: "right",
-                    ..MousePacket::default()
-                });
-            }
-        }
-    }
-
-    fn on_power_key(
-        &mut self,
-        pressed: bool,
-        now_ms: u64,
-        cfg: &MouseConfig,
-        out: &mut Vec<MousePacket>,
-    ) {
-        if pressed {
-            let within_post_lift = self
-                .last_tip_up_ms
-                .map(|t_up| now_ms.saturating_sub(t_up) <= cfg.post_lift_right_click_ms)
-                .unwrap_or(false);
-            if self.tip_down || within_post_lift {
-                self.power_rc_armed_ms = Some(now_ms);
-            } else {
-                self.power_rc_armed_ms = None;
-            }
-        } else if let Some(t_down) = self.power_rc_armed_ms.take() {
-            if now_ms.saturating_sub(t_down) <= SHORT_CLICK_MAX_MS {
-                out.push(MousePacket {
-                    active: self.tip_down,
-                    click: "right",
-                    ..MousePacket::default()
-                });
-            }
-        }
+    fn side_button(&mut self, left: bool, pressed: bool, out: &mut Vec<MousePacket>) {
+        let state = if left { &mut self.side_lb_active } else { &mut self.side_rb_active };
+        if *state == pressed { return; }
+        *state = pressed;
+        self.in_second_tap = false;
+        self.first_tap_up_ms = None;
+        // A tip drag and a physical left press share one host button.
+        if left && self.tip_drag_locked { return; }
+        let edge = if pressed { 1 } else { -1 };
+        out.push(MousePacket {
+            active: self.tip_down,
+            lb: if left { edge } else { 0 },
+            rb: if left { 0 } else { edge },
+            ..MousePacket::default()
+        });
     }
 }
 
@@ -522,121 +455,37 @@ mod tests {
     }
 
     #[test]
-    fn test_side_buttons_and_power_right_click_window() {
+    fn test_buttons_with_and_without_contact() {
+        let cfg = MouseConfig::default();
+        for contact in [false, true] {
+            let mut g = GestureEngine::new();
+            let mut out = Vec::new();
+            g.handle_input(RawInputEvent::Key { code: KEY_CAMERA, pressed: contact }, 100, &cfg, &mut out);
+            out.clear();
+            for code in [KEY_VOLUMEUP, KEY_VOLUMEDOWN, crate::input::KEY_POWER] {
+                for pressed in [true, true, false, false] {
+                    g.handle_input(RawInputEvent::Key { code, pressed }, 200, &cfg, &mut out);
+                }
+            }
+            assert_eq!(out.iter().map(|p| (p.lb,p.rb)).collect::<Vec<_>>(),
+                       [(1,0),(-1,0),(0,1),(0,-1)]);
+        }
+    }
+
+    #[test]
+    fn test_switch_releases_buttons_after_lift() {
         let cfg = MouseConfig::default();
         let mut g = GestureEngine::new();
         let mut out = Vec::new();
-
-        // Enter mouse mode
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_CAMERA,
-                pressed: true,
-            },
-            1000,
-            &cfg,
-            &mut out,
-        );
+        for (code,pressed,t) in [(KEY_CAMERA,true,100),(KEY_VOLUMEUP,true,200),
+                                  (KEY_CAMERA,false,400),(KEY_VOLUMEDOWN,true,500)] {
+            g.handle_input(RawInputEvent::Key { code, pressed }, t, &cfg, &mut out);
+        }
         out.clear();
-
-        // Side Vol+ -> lb: 1, release -> lb: -1
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_VOLUMEUP,
-                pressed: true,
-            },
-            1050,
-            &cfg,
-            &mut out,
-        );
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_VOLUMEUP,
-                pressed: false,
-            },
-            1120,
-            &cfg,
-            &mut out,
-        );
-        assert_eq!(out[0].lb, 1);
-        assert_eq!(out[1].lb, -1);
-        out.clear();
-
-        // Side Vol- short press -> click: "right"
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_VOLUMEDOWN,
-                pressed: true,
-            },
-            1200,
-            &cfg,
-            &mut out,
-        );
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_VOLUMEDOWN,
-                pressed: false,
-            },
-            1280,
-            &cfg,
-            &mut out,
-        );
-        assert_eq!(out[0].click, "right");
-        out.clear();
-
-        // Lift pen tip at 1500ms, then press Power key at 2050ms (550ms <= 800ms window!) -> click: "right"
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_CAMERA,
-                pressed: false,
-            },
-            1500,
-            &cfg,
-            &mut out,
-        );
-        out.clear();
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_POWER,
-                pressed: true,
-            },
-            2050,
-            &cfg,
-            &mut out,
-        );
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_POWER,
-                pressed: false,
-            },
-            2150,
-            &cfg,
-            &mut out,
-        );
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].click, "right");
-
-        // Power key pressed at 3000ms (1500ms > 800ms after lift) -> ignored!
-        out.clear();
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_POWER,
-                pressed: true,
-            },
-            3000,
-            &cfg,
-            &mut out,
-        );
-        g.handle_input(
-            RawInputEvent::Key {
-                code: KEY_POWER,
-                pressed: false,
-            },
-            3100,
-            &cfg,
-            &mut out,
-        );
-        assert!(out.is_empty());
+        g.force_reset(&mut out);
+        g.force_reset(&mut out);
+        assert_eq!(out.len(),1);
+        assert_eq!((out[0].lb,out[0].rb),(-1,-1));
     }
 
     #[test]

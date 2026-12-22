@@ -296,7 +296,7 @@ mod linux_impl {
     }
 
     extern "C" {
-        fn open(pathname: *const u8, flags: i32) -> i32;
+        fn open(pathname: *const u8, flags: i32, ...) -> i32;
         fn close(fd: i32) -> i32;
         fn ioctl(fd: i32, request: u64, ...) -> i32;
         fn mmap(

@@ -8,20 +8,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::json::{JsonBuilder, JsonValue};
+use crate::json::JsonValue;
+use crate::pairing::{self, Key};
 
 pub const TCP_PORT: u16 = 8766;
 pub const UDP_DISCOVER_PORT: u16 = 8767;
 pub const LOCAL_MOUSE_RELAY_ADDR: &str = "127.0.0.1:18768";
-pub const DISCOVERED_HOST_IP_FILE: &str = "/tmp/vibewand_host.ip";
-pub const CONFIG_PATH: &str = "/userdata/vibewand/config.json";
-pub const DEFAULT_FALLBACK_IP: &str = "192.168.137.1";
-pub const HOTSPOT_GATEWAY_IP: &str = "192.168.137.1";
-
 #[derive(Clone, Debug)]
 pub enum TransportEvent {
+    Motion(i64, i64),
     Connected {
         session_id: u64,
         transport: String, // "usb" | "wifi" | "bt"
@@ -36,6 +33,8 @@ pub enum TransportEvent {
 }
 
 struct ActiveWriter {
+    session_key: Key,
+    local_ip: Option<IpAddr>,
     session_id: u64,
     transport: String,
     peer: String,
@@ -51,7 +50,6 @@ pub struct HostBridge {
 
 impl HostBridge {
     pub fn new() -> Self {
-        ensure_default_config();
         Self {
             active: Arc::new(Mutex::new(None)),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -88,14 +86,15 @@ impl HostBridge {
     }
 
     pub fn start(&self, ev_tx: Sender<TransportEvent>) {
-        // 1. Start TCP (USB + Wi-Fi Discovery + Hotspot + Config IPs) connector loop
+        // 1. Start TCP (USB + paired Wi-Fi discovery) connector loop
         let bridge_tcp = self.clone();
         let tx_tcp = ev_tx.clone();
         thread::spawn(move || tcp_connector_loop(bridge_tcp, tx_tcp));
 
         // 2. Start local UDP mouse packet relay (127.0.0.1:18768 -> USB/BT NDJSON)
         let bridge_mouse = self.clone();
-        thread::spawn(move || local_mouse_relay_loop(bridge_mouse));
+        let motion_tx = ev_tx.clone();
+        thread::spawn(move || local_mouse_relay_loop(bridge_mouse, motion_tx));
 
         // 3. Start Bluetooth RFCOMM Channel 1 server loop (Linux aarch64)
         #[cfg(target_os = "linux")]
@@ -113,22 +112,43 @@ impl HostBridge {
             .and_then(|g| g.as_ref().map(|a| a.transport.clone()))
     }
 
+    // The Mac only accepts PCM from the IP of the controlling TCP session.
+    // DHCP renewals can leave two addresses on wlan0 after resume.
+    pub fn mic_socket(&self, session_id: u64, port: u16) -> std::io::Result<UdpSocket> {
+        let guard = self.active.lock().unwrap();
+        let active = guard.as_ref()
+            .filter(|a| a.session_id == session_id && a.transport == "wifi")
+            .ok_or(std::io::ErrorKind::NotConnected)?;
+        let local = active.local_ip.ok_or(std::io::ErrorKind::AddrNotAvailable)?;
+        let mut dst = active.peer.parse::<SocketAddr>().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        dst.set_port(port);
+        let socket = UdpSocket::bind(SocketAddr::new(local, 0))?;
+        socket.connect(dst)?;
+        Ok(socket)
+    }
+
+    pub fn mic_key(&self, id: u64, recording: &str) -> Option<Key> {
+        let guard = self.active.lock().ok()?;
+        let active = guard.as_ref().filter(|a| a.session_id == id)?;
+        Some(pairing::tag(&active.session_key, &[b"mic", recording.as_bytes()]))
+    }
+
     fn attach_session(
         &self,
         transport: &str,
         peer: &str,
+        session_key: Key,
+        local_ip: Option<IpAddr>,
         reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
         ev_tx: &Sender<TransportEvent>,
     ) -> u64 {
-        if transport == "wifi" {
-            if let Some((ip_part, _)) = peer.rsplit_once(':') {
-                let _ = fs::write(DISCOVERED_HOST_IP_FILE, format!("{}\n", ip_part));
-            }
-        }
         let sid = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.active.lock() {
+            if guard.is_some() { return 0; }
             *guard = Some(ActiveWriter {
+                session_key,
+                local_ip,
                 session_id: sid,
                 transport: transport.to_string(),
                 peer: peer.to_string(),
@@ -183,27 +203,33 @@ impl HostBridge {
     }
 }
 
-fn ensure_default_config() {
-    if fs::metadata("/userdata/vibewand").is_ok() && fs::metadata(CONFIG_PATH).is_err() {
-        let default_cfg = format!(
-            "{{\n  \"host_ips\": [\"{}\"],\n  \"port\": {}\n}}\n",
-            DEFAULT_FALLBACK_IP, TCP_PORT
-        );
-        let _ = fs::write(CONFIG_PATH, default_cfg);
-    }
-}
-
 /// Relays local `penmoused` UDP packets (`127.0.0.1:18768`) over USB adb-reverse or Bluetooth RFCOMM
-/// when direct LAN Wi-Fi UDP is not the active transport.
-fn local_mouse_relay_loop(bridge: HostBridge) {
+/// on the verified connection, including Wi-Fi.
+fn local_mouse_relay_loop(bridge: HostBridge, tx: Sender<TransportEvent>) {
     let Ok(sock) = UdpSocket::bind(LOCAL_MOUSE_RELAY_ADDR) else {
         eprintln!("[mouse-relay] Could not bind {}", LOCAL_MOUSE_RELAY_ADDR);
         return;
     };
     let mut buf = [0u8; 512];
+    let mut last = Instant::now() - Duration::from_millis(40);
+    let mut delta = (0i64, 0i64);
     while let Ok((n, _)) = sock.recv_from(&mut buf) {
+        // The local copy exists on Wi-Fi too. Keep the display below 30 fps.
+        if let Ok(line) = std::str::from_utf8(&buf[..n]) {
+            if let Ok(pkt) = JsonValue::parse(line) {
+                delta.0 += pkt.get_i64("dx").unwrap_or(0).clamp(-100, 100);
+                delta.1 += pkt.get_i64("dy").unwrap_or(0).clamp(-100, 100);
+                if last.elapsed() >= Duration::from_millis(34) || pkt.get_bool("active") == Some(false) {
+                    if delta != (0, 0) {
+                        let _ = tx.send(TransportEvent::Motion(delta.0, delta.1));
+                        last = Instant::now();
+                    }
+                    delta = (0, 0);
+                }
+            }
+        }
         if let Some(kind) = bridge.active_transport_kind() {
-            if kind == "usb" || kind == "bt" {
+            if matches!(kind.as_str(), "wifi" | "usb" | "bt") {
                 if let Ok(s) = std::str::from_utf8(&buf[..n]) {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
@@ -215,122 +241,28 @@ fn local_mouse_relay_loop(bridge: HostBridge) {
     }
 }
 
-fn load_config_targets() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    let mut port = TCP_PORT;
-
-    if let Ok(raw) = fs::read_to_string(CONFIG_PATH) {
-        if let Ok(val) = JsonValue::parse(&raw) {
-            if let Some(p) = val.get_i64("port") {
-                if (1..=65535).contains(&p) {
-                    port = p as u16;
-                }
-            }
-            if let Some(ip_str) = val.get_str("host_ip") {
-                if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                    out.push(SocketAddr::new(ip, port));
-                }
-            }
-            if let Some(arr) = val.get_array("host_ips") {
-                for item in arr {
-                    if let JsonValue::Str(s) = item {
-                        if let Ok(ip) = s.parse::<IpAddr>() {
-                            let sa = SocketAddr::new(ip, port);
-                            if !out.contains(&sa) {
-                                out.push(sa);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(default_ip) = DEFAULT_FALLBACK_IP.parse::<IpAddr>() {
-        let fallback = SocketAddr::new(default_ip, port);
-        if !out.contains(&fallback) {
-            out.push(fallback);
-        }
-    }
-    out
-}
-
-fn try_tcp_connect(addr: SocketAddr, timeout: Duration) -> Option<TcpStream> {
-    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+fn try_tcp_connect(addr: SocketAddr, timeout: Duration) -> Option<(TcpStream, Key)> {
+    let key = pairing::load()?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_nodelay(true);
+    // Heartbeats must expire even if the old access point vanished without FIN.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let ms: libc::c_int = 12000;
+        libc::setsockopt(stream.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT,
+            (&ms as *const libc::c_int).cast(), std::mem::size_of_val(&ms) as libc::socklen_t);
+    }
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_read_timeout(None);
-    Some(stream)
-}
-
-fn udp_discover_host() -> Option<SocketAddr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(450)));
-
-    let mut b = JsonBuilder::new();
-    b.str("magic", "VIBEWAND_DISCOVER");
-    let probe = b.finish();
-
-    let mut broadcast_targets = vec![
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), UDP_DISCOVER_PORT),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 137, 255)), UDP_DISCOVER_PORT),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 31, 255)), UDP_DISCOVER_PORT),
-    ];
-
-    // Also compute local subnet .255 broadcast (pure kernel route lookup, sends 0 packets)
-    if let Ok(probe_sock) = UdpSocket::bind("0.0.0.0:0") {
-        if probe_sock.connect("192.168.1.1:80").is_ok() {
-            if let Ok(SocketAddr::V4(local_v4)) = probe_sock.local_addr() {
-                let oct = local_v4.ip().octets();
-                if oct[0] != 127 && oct[0] != 0 {
-                    let sub_bcast = SocketAddr::new(
-                        IpAddr::V4(Ipv4Addr::new(oct[0], oct[1], oct[2], 255)),
-                        UDP_DISCOVER_PORT,
-                    );
-                    if !broadcast_targets.contains(&sub_bcast) {
-                        broadcast_targets.push(sub_bcast);
-                    }
-                }
-            }
-        }
-    }
-
-    for target in &broadcast_targets {
-        let _ = sock.send_to(probe.as_bytes(), target);
-    }
-
-    let mut buf = [0u8; 512];
-    if let Ok((n, src)) = sock.recv_from(&mut buf) {
-        if let Ok(txt) = std::str::from_utf8(&buf[..n]) {
-            if let Ok(val) = JsonValue::parse(txt.trim()) {
-                if val.get_str("magic") == Some("VIBEWAND_HOST") {
-                    let port = val
-                        .get_i64("port")
-                        .filter(|&p| (1..=65535).contains(&p))
-                        .map(|p| p as u16)
-                        .unwrap_or(TCP_PORT);
-                    let ip = val
-                        .get_str("ip")
-                        .and_then(|s| s.parse::<IpAddr>().ok())
-                        .unwrap_or_else(|| src.ip());
-                    return Some(SocketAddr::new(ip, port));
-                }
-            }
-        }
-    }
-    None
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let session = pairing::authenticate(&key, &mut stream).ok()?;
+    stream.set_read_timeout(None).ok()?;
+    Some((stream, session))
 }
 
 fn tcp_connector_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
     let usb_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), TCP_PORT);
-    let hotspot_addr = SocketAddr::new(
-        HOTSPOT_GATEWAY_IP
-            .parse::<IpAddr>()
-            .unwrap_or(IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1))),
-        TCP_PORT,
-    );
-
+    let mac_name = fs::read_to_string("/userdata/vibewand/.wand-host").unwrap_or_default();
     loop {
         if bridge.is_connected() {
             thread::sleep(Duration::from_millis(600));
@@ -338,12 +270,13 @@ fn tcp_connector_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
         }
 
         // Priority 1: USB adb reverse (127.0.0.1:8766)
-        if let Some(stream) = try_tcp_connect(usb_addr, Duration::from_millis(300)) {
+        if let Some((stream, session_key)) = try_tcp_connect(usb_addr, Duration::from_millis(300)) {
             if let Ok(writer) = stream.try_clone() {
                 eprintln!("[transport] Connected over USB ({})", usb_addr);
                 bridge.attach_session(
                     "usb",
                     &usb_addr.to_string(),
+                    session_key, stream.local_addr().ok().map(|addr| addr.ip()),
                     Box::new(stream),
                     Box::new(writer),
                     &ev_tx,
@@ -357,8 +290,8 @@ fn tcp_connector_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
         }
 
         // Priority 2: UDP LAN Broadcast Discovery (:8767 -> :8766)
-        if let Some(discovered) = udp_discover_host() {
-            if let Some(stream) = try_tcp_connect(discovered, Duration::from_millis(750)) {
+        if let Some(discovered) = crate::discovery::find(mac_name.trim(), false) {
+            if let Some((stream, session_key)) = try_tcp_connect(discovered, Duration::from_millis(750)) {
                 if let Ok(writer) = stream.try_clone() {
                     let kind = if discovered.ip().is_loopback() {
                         "usb"
@@ -369,50 +302,12 @@ fn tcp_connector_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
                     bridge.attach_session(
                         kind,
                         &discovered.to_string(),
+                        session_key, stream.local_addr().ok().map(|addr| addr.ip()),
                         Box::new(stream),
                         Box::new(writer),
                         &ev_tx,
                     );
                     continue;
-                }
-            }
-        }
-
-        if bridge.is_connected() {
-            continue;
-        }
-
-        // Priority 3: Windows Mobile Hotspot Gateway (192.168.137.1:8766)
-        if let Some(stream) = try_tcp_connect(hotspot_addr, Duration::from_millis(450)) {
-            if let Ok(writer) = stream.try_clone() {
-                eprintln!("[transport] Connected over Hotspot Wi-Fi ({})", hotspot_addr);
-                bridge.attach_session(
-                    "wifi",
-                    &hotspot_addr.to_string(),
-                    Box::new(stream),
-                    Box::new(writer),
-                    &ev_tx,
-                );
-                continue;
-            }
-        }
-
-        // Priority 4: Configured Host IPs in /userdata/vibewand/config.json (default 192.168.137.1 / auto-discovered via UDP :8767)
-        for cfg_addr in load_config_targets() {
-            if bridge.is_connected() {
-                break;
-            }
-            if let Some(stream) = try_tcp_connect(cfg_addr, Duration::from_millis(550)) {
-                if let Ok(writer) = stream.try_clone() {
-                    eprintln!("[transport] Connected over Configured Wi-Fi ({})", cfg_addr);
-                    bridge.attach_session(
-                        "wifi",
-                        &cfg_addr.to_string(),
-                        Box::new(stream),
-                        Box::new(writer),
-                        &ev_tx,
-                    );
-                    break;
                 }
             }
         }
@@ -526,12 +421,25 @@ fn bt_rfcomm_server_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
             );
             eprintln!("[bt] Accepted RFCOMM connection from {}", mac_str);
 
-            let reader_file = unsafe { fs::File::from_raw_fd(client_fd) };
+            let mut reader_file = unsafe { fs::File::from_raw_fd(client_fd) };
+            if bridge.is_connected() { continue; }
+            let Some(key) = pairing::load() else { continue; };
+            let timeout = |seconds: i64| {
+                let tv = [seconds, 0i64];
+                // Linux aarch64 SO_RCVTIMEO / SO_SNDTIMEO
+                [20,21].into_iter().all(|opt| unsafe {
+                    setsockopt(client_fd, SOL_SOCKET, opt, tv.as_ptr().cast(), std::mem::size_of_val(&tv) as u32) == 0
+                })
+            };
+            if !timeout(2) { continue; }
+            let Ok(session_key) = pairing::authenticate(&key, &mut reader_file) else { continue; };
+            if !timeout(0) { continue; }
             match reader_file.try_clone() {
                 Ok(writer_file) => {
                     bridge.attach_session(
                         "bt",
                         &mac_str,
+                        session_key, None,
                         Box::new(reader_file),
                         Box::new(writer_file),
                         &ev_tx,
@@ -547,5 +455,31 @@ fn bt_rfcomm_server_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
             let _ = close(fd);
         }
         thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod mic_tests {
+    use super::*;
+
+    #[test]
+    fn mic_uses_active_control_source_only() {
+        let bridge = HostBridge::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, remote) = listener.accept().unwrap();
+        let recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let id = bridge.attach_session("wifi", &tcp.peer_addr().unwrap().to_string(),
+            [5;32], Some(tcp.local_addr().unwrap().ip()), Box::new(tcp.try_clone().unwrap()), Box::new(tcp), &tx);
+        assert!(bridge.mic_socket(id + 1, port).is_err());
+        let sock = bridge.mic_socket(id, port).unwrap();
+        sock.send(b"VWM1").unwrap();
+        let mut buf = [0; 4];
+        let (_, src) = recv.recv_from(&mut buf).unwrap();
+        assert_eq!(src.ip(), remote.ip());
+        assert_eq!(&buf, b"VWM1");
     }
 }

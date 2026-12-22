@@ -1,16 +1,15 @@
 #!/bin/sh
 # /userdata/vibewand/wifi_setup.sh — One-command LAN Wi-Fi Provisioning Helper for TR205
-# Usage: sh /userdata/vibewand/wifi_setup.sh "<SSID>" "<PASSWORD>" [OPTIONAL_HOST_IP]
+# Usage: sh /userdata/vibewand/wifi_setup.sh "<SSID>" "<PASSWORD>"
 
 set -e
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 SSID="$1"
 PASS="$2"
-HOST_IP="$3"
 
 if [ -z "${SSID}" ]; then
-    echo "Usage: $0 <WIFI_SSID> [WIFI_PASSWORD] [OPTIONAL_HOST_IP]"
+    echo "Usage: $0 <WIFI_SSID> [WIFI_PASSWORD]"
     exit 1
 fi
 
@@ -48,16 +47,6 @@ EOF
 fi
 chmod 600 "${CONF}"
 
-if [ -n "${HOST_IP}" ]; then
-    cat >/userdata/vibewand/config.json <<EOF
-{
-  "host_ips": ["${HOST_IP}"],
-  "port": 8766
-}
-EOF
-    echo "[wifi] Updated /userdata/vibewand/config.json with host IP ${HOST_IP}"
-fi
-
 echo "[wifi] Connecting wlan0 to SSID: ${SSID} ..."
 ifconfig wlan0 up 2>/dev/null || ip link set wlan0 up 2>/dev/null || true
 wpa_cli -i wlan0 disconnect >/dev/null 2>&1 || true
@@ -83,4 +72,4 @@ udhcpc -i wlan0 -n -q -t 8 || dhcpcd wlan0 || true
 
 IP_INFO=$(ifconfig wlan0 2>/dev/null | grep "inet " || ip addr show wlan0 2>/dev/null | grep "inet ")
 echo "[wifi] Connected! ${IP_INFO}"
-echo "[wifi] vibewandd will auto-discover PC host via UDP :8767 or /userdata/vibewand/config.json."
+echo "[wifi] vibewandd will auto-discover PC host via authenticated UDP discovery and Bonjour."

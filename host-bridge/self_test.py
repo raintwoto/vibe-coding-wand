@@ -4,18 +4,21 @@ Comprehensive End-to-End Automated Verification Suite for Vibe Coding Wand Host 
 
 Tests:
 1. 64-bit Win32 SendInput struct size (40 bytes) & dry-run cursor/mouse injection
-2. UDP :8767 LAN auto-discovery (VIBEWAND_DISCOVER -> VIBEWAND_HOST)
+2. UDP :8767 LAN auto-discovery (paired)
 3. Offline <50ms escape hatch on POST /api/approval
 4. Simulated TR205 pen TCP NDJSON lifecycle (hello, heartbeat, /api/state, /api/quota/calibrate)
 5. Blocking approval roundtrip (POST /api/approval <-> approval_request / approval_reply / approval_clear)
 6. Real WAV speech synthesis + local sherpa-onnx SenseVoice int8 ASR in code_input & multi-turn agent_chat
-7. Optical pen mouse packets over UDP (:8768) and TCP (:8766) passthrough
+7. Optical pen mouse packets over paired TCP only
 8. Web Console HTML & WebSocket (/ws/console) telemetry
 """
 
 from __future__ import annotations
 
 import asyncio
+import pairing
+import secrets
+from unittest.mock import patch
 import base64
 import ctypes
 import json
@@ -134,6 +137,7 @@ async def test_port_conflict_relocation() -> None:
         assert gw.port_warnings, "expected a port conflict warning"
         assert gw.usb_host_port != conflict_port, gw.usb_host_port
         r, w = await asyncio.open_connection("127.0.0.1", gw.usb_host_port)
+        await authenticate_test_pen(r, w)
         w.write(b'{"type":"hello","device":"TR205","transport":"usb","battery":77}\n')
         await w.drain()
         for _ in range(30):
@@ -148,6 +152,19 @@ async def test_port_conflict_relocation() -> None:
         foreign.close()
 
 
+TEST_KEY = secrets.token_bytes(32)
+
+
+async def authenticate_test_pen(reader, writer):
+    pen = secrets.token_bytes(32)
+    writer.write(b"VW13P" + pen)
+    reply = await asyncio.wait_for(reader.readexactly(64), 2)
+    ctx = pen + reply[:32]
+    assert reply[32:] == pairing.tag(TEST_KEY, b"host" + ctx)
+    writer.write(pairing.tag(TEST_KEY, b"pen" + ctx))
+
+
+@patch.object(pairing, "load", lambda: ("simulated", TEST_KEY))
 async def run_all_tests() -> None:
     await test_port_conflict_relocation()
     print("=== [1/8] Checking Win32 x64 SendInput struct & dry-run injection ===")
@@ -199,19 +216,17 @@ async def run_all_tests() -> None:
 
         try:
             print("=== [2/8] Testing UDP Auto-Discovery Responder ===")
-            def _probe_udp() -> Dict[str, Any]:
+            def _probe_udp():
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
                     usock.settimeout(2.0)
-                    usock.sendto(
-                        json.dumps({"magic": "VIBEWAND_DISCOVER"}).encode("utf-8"),
-                        ("127.0.0.1", udp_port),
-                    )
-                    raw_reply, _ = usock.recvfrom(1024)
-                    return json.loads(raw_reply.decode("utf-8"))
+                    probe = b"VW13D" + secrets.token_bytes(32)
+                    probe += pairing.tag(TEST_KEY, probe)
+                    usock.sendto(probe, ("127.0.0.1", udp_port))
+                    reply, _ = usock.recvfrom(1024)
+                    assert reply == pairing.discovery(probe, tcp_port)
 
-            disc_reply = await asyncio.to_thread(_probe_udp)
-            assert disc_reply == {"magic": "VIBEWAND_HOST", "port": tcp_port}, disc_reply
-            print(f"  [PASS] UDP discovery replied: {disc_reply}")
+            await asyncio.to_thread(_probe_udp)
+            print("  [PASS] Paired UDP discovery")
 
             print("=== [3/8] Testing Offline Approval Escape Hatch (<50ms) ===")
             t0 = time.perf_counter()
@@ -227,6 +242,7 @@ async def run_all_tests() -> None:
 
             print("=== [4/8] Testing Simulated TR205 Pen TCP NDJSON Session & State Sync ===")
             reader, writer = await asyncio.open_connection("127.0.0.1", tcp_port, limit=16 * 1024 * 1024)
+            await authenticate_test_pen(reader, writer)
             writer.write(
                 (
                     json.dumps(
@@ -464,7 +480,7 @@ async def run_all_tests() -> None:
             await writer.drain()
             await asyncio.sleep(0.15)
             st_after_mouse = (await client.get("/api/status")).json()
-            assert st_after_mouse["mouse"]["packets_rx"] >= 2
+            assert st_after_mouse["mouse"]["packets_rx"] == 1
             print(
                 f"  [PASS] Optical mouse packets processed: rx={st_after_mouse['mouse']['packets_rx']} (last_source={st_after_mouse['mouse']['last_source']})"
             )

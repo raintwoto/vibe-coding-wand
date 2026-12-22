@@ -8,3 +8,8 @@ opt-level = "s"
 lto = true
 strip = true
 panic = "abort"
+
+[dependencies]
+hmac = "0.12.1"
+sha2 = "0.10.9"
+libc = "0.2"

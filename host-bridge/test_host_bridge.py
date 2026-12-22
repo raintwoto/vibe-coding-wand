@@ -20,7 +20,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import httpx
 import pytest
@@ -42,6 +42,7 @@ def _make_service_with_fake_pen(tmp_path: Path, dry_run: bool = True):
 
     svc.gateway.sessions["pen-1"] = PenSession(
         session_id="pen-1",
+        session_key=b"a"*32,
         transport="wifi",
         peer="192.0.2.35:55614",
         send_fn=fake_send,
@@ -585,7 +586,7 @@ def test_audio_stream_resample_devices_and_api_lifecycle(tmp_path: Path) -> None
             ):
                 r_start = (await client.post("/api/audio_stream/start", json={"device": "default"})).json()
                 assert r_start["ok"] is True
-                m_start.assert_called_once_with("192.0.2.35", "default")
+                m_start.assert_called_once_with("192.0.2.35:55614", "default", "tcp", ANY)
 
                 r_stop = (await client.post("/api/audio_stream/stop")).json()
                 assert r_stop["ok"] is True
@@ -598,7 +599,7 @@ def test_audio_stream_resample_devices_and_api_lifecycle(tmp_path: Path) -> None
             ):
                 r_vm = await svc.trigger_toggle_voice_mode(dry_run=False, inspect_only=False)
                 assert r_vm["ok"] is True
-                m_auto_start.assert_called_once_with("192.0.2.35", "default")
+                m_auto_start.assert_called_once_with("192.0.2.35:55614", "default", "tcp", ANY)
 
     asyncio.run(_run())
 
@@ -723,6 +724,7 @@ def test_bluetooth_scan_connect_disconnect_and_bt_pcm_chunk_stream(tmp_path: Pat
 
             svc.gateway.sessions["bt-1"] = PenSession(
                 session_id="bt-1",
+                session_key=b"b"*32,
                 transport="bt",
                 peer="bt://AA:BB:CC:DD:EE:FF:1",
                 send_fn=_bt_send,

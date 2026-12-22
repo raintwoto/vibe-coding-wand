@@ -11,8 +11,8 @@ pub static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
-    fn open(pathname: *const u8, flags: i32) -> i32;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn open(pathname: *const u8, flags: i32, ...) -> i32;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
 }
 
@@ -25,7 +25,7 @@ extern "C" fn handle_posix_signal(_sig: i32) {
     unsafe {
         let fd = open(PATH_CS.as_ptr(), 1);
         if fd >= 0 {
-            let _ = write(fd, ZERO_NL.as_ptr(), ZERO_NL.len());
+            let _ = write(fd, ZERO_NL.as_ptr().cast(), ZERO_NL.len());
             let _ = close(fd);
         }
     }

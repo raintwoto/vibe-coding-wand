@@ -1,16 +1,12 @@
 //! `vibewandd` — Vibe Coding Wand hardware daemon for Sogou S10 (`TR205`, Rockchip RK3326 aarch64).
-//! 100% pure Rust `std` (zero third-party dependencies).
+//! Uses RustCrypto for pairing and libc for network interface discovery.
 //!
-//! Updated interaction contract (#8 & #10):
-//! - Pen-Tip (`KEY_CAMERA = 212`, `event3`) pressed -> Optical Mouse mode active (`mouse_active = true`),
-//!   volume keys yielded to `penmoused`, HUD displays `🖱 笔鼠激活` & PetAvatar enters `"mouse"`.
-//! - Pen-Tip lifted (`mouse_active = false`):
-//!   - Hold `KEY_VOLUMEUP (115)` -> `code_input` PTT dictation (cursor prompt input on PC).
-//!   - Hold `KEY_VOLUMEDOWN (114)` -> `agent_chat` continuous multi-turn voice chat with Agent.
-//! - Dangerous command approval -> Pure touchscreen operation (`[批准]` / `[拒绝]`).
-//! - Stock Dicpen switch -> HUD `[原厂词典]` button; return from Stock Dicpen via Vol+ & Vol- 2s hold.
+//! Select voice or mouse in Settings. Short power press clears the focused ChatGPT draft. Hold for 2.5 s to shut down.
+//! While disarmed the tip is ignored and volume keys retain their voice bindings.
 
 mod audio;
+mod discovery;
+mod pairing;
 mod audio_stream;
 mod bt_agent;
 mod codec;
@@ -39,6 +35,47 @@ use json::{JsonBuilder, JsonValue};
 use transport::{HostBridge, TransportEvent};
 use tts::{sync_alsa_mixer_best_effort, AudioPlayer, DEFAULT_SPEAKER_VOLUME};
 use ws::WsHub;
+
+const DEEP_IDLE: Duration = Duration::from_secs(300);
+const RESUME_GUARD: Duration = Duration::from_millis(1200);
+const SLEEP_RETRY: Duration = Duration::from_secs(30);
+
+fn can_suspend() -> bool {
+    // Fail awake on an unknown input layout or an unreadable power supply.
+    let matches = |file, value| fs::read_to_string(file).is_ok_and(|s| s.trim() == value);
+    matches("/sys/class/input/event0/device/name", "rk8xx_pwrkey")
+        && matches("/sys/class/input/event3/device/name", "gpio-keys")
+        && matches("/sys/class/input/event0/device/device/power/wakeup", "enabled")
+        && matches("/sys/class/input/event3/device/device/power/wakeup", "enabled")
+        && matches("/sys/class/power_supply/ac/online", "0")
+        && matches("/sys/class/power_supply/usb/online", "0")
+        && matches("/sys/class/power_supply/battery/status", "Discharging")
+}
+
+const PEN_LABEL: &str = "/userdata/vibewand/label.txt";
+
+fn valid_label(text: &str) -> bool {
+    text.chars().count() <= 8 && text.chars().all(|c|
+        c.is_ascii_alphanumeric() || ('一'..='鿿').contains(&c))
+}
+
+fn save_label(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if !valid_label(text) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let tmp = path.with_extension("next");
+    let file = fs::File::create(&tmp)?;
+    use std::io::Write;
+    (&file).write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(tmp, path)
+}
+
+fn pen_suffix() -> String {
+    let mac = fs::read_to_string("/sys/class/net/wlan0/address").unwrap_or_default();
+    let digits: String = mac.chars().filter(char::is_ascii_hexdigit).collect();
+    if digits.len() == 12 { digits[8..].to_ascii_uppercase() } else { String::new() }
+}
 
 const WS_BIND_ADDR: &str = "127.0.0.1:18765";
 const SWITCH_STOCK_FLAG: &str = "/tmp/vibewand_switch_stock";
@@ -424,7 +461,7 @@ enum AppEvent {
     TouchWake,
     UiJson(String),
     RmsTick(f32, u64),
-    Tick100ms,
+    Maintenance,
 }
 
 struct DaemonState {
@@ -439,6 +476,8 @@ struct DaemonState {
     model_name: String,
     quota_pct: i64,
     quota_label: String,
+    pen_label: String,
+    pen_suffix: String,
     focus_text: String,
     last_text: String,
     queued_text: String,
@@ -455,11 +494,11 @@ struct DaemonState {
 
     // Optical pen mouse state (KEY_CAMERA = 212)
     mouse_active: bool,
-    mouse_released_at: Option<Instant>,
 
     // Recording / PTT & TTS state
     recorder: Option<PttRecorder>,
     ptt_source: Option<PttSource>,
+    mic_streaming: bool,
     rms_level: f32,
     rec_ms: u64,
     tts_speaking: bool,
@@ -468,13 +507,17 @@ struct DaemonState {
     volup_held: bool,
     voldown_held: bool,
     power_down_at: Option<Instant>,
-    power_woke_on_press: bool,
+    power_woke_screen: bool,
+    mouse_enabled: bool,
+    dictation_app: String,
     power_long_fired: bool,
-    power_hold_started_in_mouse: bool,
     power_hold_stage: u8,
     bindings: KeyBindings,
     volume: u8,
     screen_on: bool,
+    last_activity: Instant,
+    last_resume: Option<Instant>,
+    tip_held: bool,
     brightness_pct: u8,
     screen_brightness: u8,
 
@@ -505,6 +548,8 @@ impl DaemonState {
             model_name: "Antigravity Agent".to_string(),
             quota_pct: 100,
             quota_label: "等待电脑桥接同步".to_string(),
+            pen_label: fs::read_to_string(PEN_LABEL).ok().filter(|s| valid_label(s)).unwrap_or_default(),
+            pen_suffix: pen_suffix(),
             focus_text: "音量+口述写码 · 音量-连续对话 · 压笔尖当鼠标".to_string(),
             last_text: "小反已就绪，支持局域网 Wi-Fi / USB / 蓝牙三模自动连接".to_string(),
             queued_text: String::new(),
@@ -519,22 +564,27 @@ impl DaemonState {
             notify_on_approval: "tts".to_string(),
             approval: None,
             mouse_active: false,
-            mouse_released_at: None,
             recorder: None,
             ptt_source: None,
+            mic_streaming: false,
             rms_level: 0.0,
             rec_ms: 0,
             tts_speaking: false,
             volup_held: false,
             voldown_held: false,
             power_down_at: None,
-            power_woke_on_press: false,
+            power_woke_screen: false,
+            mouse_enabled: false,
+            dictation_app: valid_app(fs::read_to_string(DICTATION_APP).unwrap_or_default().trim())
+                .unwrap_or("chatgpt").to_owned(),
             power_long_fired: false,
-            power_hold_started_in_mouse: false,
             power_hold_stage: 0,
             bindings: KeyBindings::load_from_disk(),
             volume: load_volume_from_disk(),
             screen_on: true,
+            last_activity: Instant::now(),
+            last_resume: None,
+            tip_held: false,
             brightness_pct,
             screen_brightness,
             last_battery_poll: Instant::now(),
@@ -544,7 +594,35 @@ impl DaemonState {
         }
     }
 
+    fn maintenance_interval(&self) -> Duration {
+        if self.screen_on || self.power_down_at.is_some() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
+    fn idle_timeout_due(&self, now: Instant) -> bool {
+        self.screen_on && self.recorder.is_none() && !self.mouse_active
+            && !self.volup_held && !self.voldown_held && self.power_down_at.is_none()
+            && now.saturating_duration_since(self.last_activity) >= Duration::from_secs(10)
+    }
+
+    fn deep_sleep_due(&self, now: Instant) -> bool {
+        !self.screen_on && !self.charging && !self.tip_held && !self.mouse_active
+            && !self.volup_held && !self.voldown_held && self.power_down_at.is_none()
+            && self.ptt_source.is_none() && self.recorder.is_none() && !self.mic_streaming
+            && !self.tts_speaking && self.approval.is_none()
+            && now.saturating_duration_since(self.last_activity) >= DEEP_IDLE
+            && self.last_resume.is_none_or(|t| now.saturating_duration_since(t) >= SLEEP_RETRY)
+    }
+
+    fn just_resumed(&self, now: Instant) -> bool {
+        self.last_resume.is_some_and(|t| now.saturating_duration_since(t) < RESUME_GUARD)
+    }
+
     fn ensure_screen_on(&mut self) {
+        self.last_activity = Instant::now();
         if !self.screen_on || !read_backlight_is_on() {
             set_backlight(true, self.screen_brightness);
             self.screen_on = true;
@@ -556,21 +634,16 @@ impl DaemonState {
         self.screen_on = on;
     }
 
-    fn in_mouse_guard(&self) -> bool {
-        if self.mouse_active {
-            return true;
-        }
-        if let Some(t) = self.mouse_released_at {
-            if t.elapsed() < Duration::from_millis(160) {
-                return true;
-            }
-        }
-        false
+    // Button routing follows the selected mode, not tip contact.
+    fn mouse_owns_buttons(&self) -> bool {
+        self.mouse_enabled
     }
 
     fn to_hud_snapshot_json(&self) -> String {
         let mut b = JsonBuilder::with_capacity(720);
         b.str("type", "hud_snapshot")
+            .str("pen_label", &self.pen_label)
+            .str("pen_suffix", &self.pen_suffix)
             .bool("connected", self.connected)
             .str("transport", &self.transport_kind)
             .str("host_addr", &self.host_peer)
@@ -587,6 +660,8 @@ impl DaemonState {
             .str("notify_on_complete", &self.notify_on_complete)
             .str("notify_on_approval", &self.notify_on_approval)
             .str("mode", self.mode.as_str())
+            .bool("mouse_enabled", self.mouse_enabled)
+            .str("dictation_app", &self.dictation_app)
             .bool("mouse_active", self.mouse_active)
             .bool("tts_speaking", self.tts_speaking)
             .str(
@@ -665,10 +740,38 @@ fn read_battery_info() -> (u8, bool) {
     (cap.unwrap_or(100), status_charging || usb_online || ac_online)
 }
 
+fn valid_app(name: &str) -> Option<&str> {
+    match name {
+        "chatgpt" | "gemini" | "antigravity" | "skydive" => Some(name),
+        _ => None,
+    }
+}
+
+const DICTATION_APP: &str = "/userdata/vibewand/dictation_app.txt";
+const MOUSE_FLAG: &str = "/tmp/vibewand_mouse_enabled";
+
+fn set_mouse_enabled(path: &str, enabled: bool) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let result = if enabled { fs::create_dir(path) } else { fs::remove_dir(path) };
+    match result {
+        Err(e) if !enabled && e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if enabled && e.kind() == ErrorKind::AlreadyExists && std::path::Path::new(path).is_dir() => Ok(()),
+        other => other,
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 {
         match args[1].as_str() {
+            "--check-discovery" => {
+                let name = args.get(2).map(String::as_str).unwrap_or("");
+                match discovery::find(name, !name.is_empty()) {
+                    Some(addr) => println!("paired host: {}", addr),
+                    None => { eprintln!("No paired host found"); std::process::exit(1); }
+                }
+                return;
+            }
             "--watch-return" => {
                 let rc = input::run_stock_return_watcher();
                 if rc == 0 {
@@ -704,6 +807,7 @@ fn main() {
     eprintln!("[vibewandd] Starting Vibe Coding Wand daemon...");
     let _ = fs::remove_file(SWITCH_STOCK_FLAG);
     let _ = fs::remove_file(CMD_STOCK_TRIGGER);
+    let _ = set_mouse_enabled(MOUSE_FLAG, false);
     let state = DaemonState::new();
     // Always power on LCD backlight at daemon startup using persisted brightness
     set_backlight(true, state.screen_brightness);
@@ -770,17 +874,6 @@ fn main() {
         });
     }
 
-    // 4. 100ms System Ticker
-    {
-        let tx = app_tx.clone();
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(100));
-            if tx.send(AppEvent::Tick100ms).is_err() {
-                break;
-            }
-        });
-    }
-
     run_event_loop(
         state,
         app_rx,
@@ -809,16 +902,37 @@ fn run_event_loop(
     stream_speaking: Arc<AtomicBool>,
     stream_stop: Arc<AtomicBool>,
 ) {
-    while let Ok(ev) = rx.recv() {
+    // Input wakes recv_timeout immediately. Keep an absolute deadline so a
+    // continuous stream of events cannot starve shutdown or heartbeat checks.
+    let mut last_tick = Instant::now();
+    loop {
+        let wait = st.maintenance_interval().saturating_sub(last_tick.elapsed());
+        let ev = if wait.is_zero() {
+            AppEvent::Maintenance
+        } else {
+            match rx.recv_timeout(wait) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => AppEvent::Maintenance,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
         let mut dirty = false;
 
         match ev {
             AppEvent::Transport(tev) => match tev {
+                TransportEvent::Motion(dx, dy) => {
+                    if st.mouse_enabled && st.screen_on {
+                        let mut msg = JsonBuilder::new();
+                        msg.str("type", "motion").i64("dx", dx).i64("dy", dy);
+                        ws_hub.broadcast_ephemeral(&msg.finish());
+                    }
+                }
                 TransportEvent::Connected {
                     session_id,
                     transport,
                     peer,
                 } => {
+                    if st.mic_streaming && st.active_session_id != session_id { cancel_ptt(&mut st); }
                     st.connected = true;
                     st.active_session_id = session_id;
                     st.transport_kind = transport.clone();
@@ -833,6 +947,8 @@ fn run_event_loop(
                     let mut hello = JsonBuilder::new();
                     hello
                         .str("type", "hello")
+                        .str("pen_label", &st.pen_label)
+                        .str("pen_suffix", &st.pen_suffix)
                         .str("device", "TR205")
                         .str("transport", &transport)
                         .i64("battery", st.battery as i64)
@@ -845,6 +961,7 @@ fn run_event_loop(
                 }
                 TransportEvent::Disconnected { session_id } => {
                     if st.active_session_id == session_id {
+                        if st.mic_streaming { cancel_ptt(&mut st); }
                         st.connected = false;
                         st.transport_kind = "offline".to_string();
                         st.host_peer.clear();
@@ -859,6 +976,19 @@ fn run_event_loop(
             },
 
             AppEvent::Key(kev) => {
+                st.last_activity = Instant::now();
+                let resuming = st.just_resumed(st.last_activity);
+                if kev.code == KEY_CAMERA {
+                    st.tip_held = kev.pressed;
+                }
+                if kev.pressed && kev.code == KEY_POWER {
+                    st.power_woke_screen = !st.screen_on || resuming;
+                }
+                // A short wake pulse can be released before evdev resumes.
+                if !st.screen_on && (kev.pressed || (resuming && matches!(kev.code, KEY_CAMERA | KEY_POWER))) {
+                    st.ensure_screen_on();
+                    dirty = true;
+                }
                 if handle_key_event(
                     &mut st,
                     kev,
@@ -873,13 +1003,17 @@ fn run_event_loop(
             }
 
             AppEvent::TouchWake => {
-                // Capacitive touch must not wake a sleeping screen (prevents palm/pocket wakeups).
+                // Keep active swipes and typing awake, but ignore pocket touches.
+                if st.screen_on {
+                    st.last_activity = Instant::now();
+                }
             }
 
             AppEvent::UiJson(raw) => {
                 if !st.screen_on {
                     continue;
                 }
+                st.last_activity = Instant::now();
                 if handle_ui_command(
                     &mut st,
                     &raw,
@@ -908,8 +1042,18 @@ fn run_event_loop(
                 }
             }
 
-            AppEvent::Tick100ms => {
+            AppEvent::Maintenance => {
                 let now = Instant::now();
+                last_tick = now;
+                if st.mic_streaming && st.recorder.as_ref().is_some_and(|r| r.finished()) {
+                    stop_mic(&mut st, &bridge);
+                    dirty = true;
+                }
+
+                if st.idle_timeout_due(now) {
+                    st.set_screen_power(false);
+                    dirty = true;
+                }
 
                 // Long-press KEY_POWER (>= 2.5s -> safe shutdown with countdown overlay)
                 if let Some(since) = st.power_down_at {
@@ -960,8 +1104,9 @@ fn run_event_loop(
                     }
                 }
 
-                // Fast 1s battery & USB-C charging poll so HUD charging animation/toast triggers within <=1s
-                if now.duration_since(st.last_battery_poll) >= Duration::from_secs(1) {
+                // While dark, sample battery at the heartbeat cadence.
+                let battery_interval = if st.screen_on { 1 } else { 10 };
+                if now.duration_since(st.last_battery_poll) >= Duration::from_secs(battery_interval) {
                     st.last_battery_poll = now;
                     let (bat, chg) = read_battery_info();
                     if bat != st.battery || chg != st.charging {
@@ -984,8 +1129,24 @@ fn run_event_loop(
                     }
                 }
 
+                if st.deep_sleep_due(now) && can_suspend() {
+                    // The write blocks until Linux resumes. Leave the backlight off
+                    // for background wakes; the queued physical key turns it on.
+                    eprintln!("[sleep] entering mem after {}s idle", st.last_activity.elapsed().as_secs());
+                    let result = fs::write("/sys/power/state", b"mem\n");
+                    st.last_resume = Some(Instant::now());
+                    match result {
+                        Ok(()) => {
+                            let irq = fs::read_to_string("/sys/power/pm_wakeup_irq").unwrap_or_default();
+                            eprintln!("[sleep] resumed, IRQ {}", irq.trim());
+                        }
+                        Err(err) => eprintln!("[sleep] suspend skipped: {err}"),
+                    }
+                    continue;
+                }
+
                 // Poll Wi-Fi SSID/IP & BT MAC telemetry every 5s
-                if now.duration_since(st.last_net_poll) >= Duration::from_secs(5) {
+                if st.screen_on && now.duration_since(st.last_net_poll) >= Duration::from_secs(5) {
                     st.last_net_poll = now;
                     let (ssid, ip) = read_wifi_info();
                     let bt_mac = read_bt_mac();
@@ -1079,6 +1240,23 @@ fn handle_host_json(
     };
 
     match msg_type {
+        "set_pen_label" => {
+            let (Some(text), Some(id)) = (val.get_str("label"), val.get_str("request_id")) else {
+                return false;
+            };
+            let ok = save_label(std::path::Path::new(PEN_LABEL), text).is_ok();
+            if ok {
+                st.pen_label = text.to_string();
+                st.ensure_screen_on();
+            }
+            let mut reply = JsonBuilder::new();
+            reply.str("type", "pen_label_saved")
+                .str("request_id", id)
+                .str("label", &st.pen_label)
+                .bool("ok", ok);
+            bridge.send_json_line(&reply.finish());
+            ok
+        }
         "state" => {
             if let Some(status) = val.get_str("status") {
                 if !status.is_empty() {
@@ -1286,6 +1464,17 @@ fn handle_host_json(
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum MicEdge { Start, Stop, Ignore }
+
+fn mic_edge(app: &str, pressed: bool, streaming: bool) -> MicEdge {
+    match (app == "skydive", pressed, streaming) {
+        (_, true, false) => MicEdge::Start,
+        (true, true, true) | (false, false, true) => MicEdge::Stop,
+        _ => MicEdge::Ignore,
+    }
+}
+
 fn handle_key_event(
     st: &mut DaemonState,
     kev: KeyEvent,
@@ -1297,23 +1486,23 @@ fn handle_key_event(
 ) -> bool {
     // 1. Pen-Tip switch (`KEY_CAMERA = 212`): Optical Pen Mouse active indicator!
     if kev.code == KEY_CAMERA {
+        if !st.mouse_enabled { return false; }
         if kev.pressed {
             st.ensure_screen_on();
             st.mouse_active = true;
-            st.mouse_released_at = None;
             // Cancel any ongoing physical-key PTT if user pressed pen tip onto desk
             if matches!(st.ptt_source, Some(PttSource::Key(_))) {
-                cancel_ptt(st);
+                if st.mic_streaming { stop_mic(st, bridge); } else { cancel_ptt(st); }
             }
         } else {
             st.mouse_active = false;
-            st.mouse_released_at = Some(Instant::now());
         }
         return true;
     }
 
     // Track physical volume button hold state & wake screen on volume button press
     if kev.code == KEY_VOLUMEUP {
+        if kev.pressed && st.volup_held { return false; }
         st.volup_held = kev.pressed;
         if kev.pressed {
             st.ensure_screen_on();
@@ -1325,74 +1514,31 @@ fn handle_key_event(
         }
     }
 
-    // 2. Power button: short press toggles sleep/wake (outside 850ms mouse right-click guard);
-    //    2.5s long press (tracked in Tick100ms) works anytime to trigger safe shutdown.
+    // Maintenance owns shutdown. Never clear on a long or wake-only press.
     if kev.code == KEY_POWER {
-        eprintln!("[input] KEY_POWER {}", if kev.pressed { "DOWN" } else { "UP" });
         if kev.pressed {
-            let in_power_mouse_guard = st.mouse_active
-                || st
-                    .mouse_released_at
-                    .map(|t| t.elapsed() < Duration::from_millis(850))
-                    .unwrap_or(false);
             st.power_down_at = Some(Instant::now());
             st.power_long_fired = false;
             st.power_hold_stage = 0;
-            st.power_hold_started_in_mouse = in_power_mouse_guard;
-            st.power_woke_on_press = false;
-
-            if !in_power_mouse_guard {
-                let currently_on = st.screen_on && read_backlight_is_on();
-                if !currently_on {
-                    st.set_screen_power(true);
-                    st.power_woke_on_press = true;
-                    return true;
-                }
-            }
-            return false;
-        } else {
-            let down_at = st.power_down_at.take();
-            let long_fired = st.power_long_fired;
-            let woke_on_press = st.power_woke_on_press;
-            let started_in_mouse = st.power_hold_started_in_mouse;
-            let had_stage = st.power_hold_stage > 0;
-            st.power_long_fired = false;
-            st.power_woke_on_press = false;
-            st.power_hold_started_in_mouse = false;
-            st.power_hold_stage = 0;
-
-            if long_fired {
-                return false;
-            }
-            if started_in_mouse || woke_on_press {
-                return had_stage;
-            }
-            let held_ms = down_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
-            if held_ms < 1500 {
-                let pwr_bind = st.bindings.power.as_str();
-                if matches!(
-                    pwr_bind,
-                    "" | "none" | "disabled" | "default" | "power" | "mouse_right" | "screen_toggle"
-                ) {
-                    cancel_ptt(st);
-                    st.set_screen_power(false);
-                    return true;
-                }
-                let mut msg = JsonBuilder::with_capacity(128);
-                msg.str("type", "key_action")
-                    .str("key", "power")
-                    .str("mode", "default_mode")
-                    .str("action", pwr_bind);
-                if bridge.send_json_line(&msg.finish()) {
-                    st.focus_text = format!("已触发按键动作: {}", pwr_bind);
-                } else {
-                    st.focus_text = format!("电脑未连接，无法执行 {}", pwr_bind);
-                }
-                return true;
-            }
-            return had_stage;
+            st.ensure_screen_on();
+            return true;
         }
-    } else if st.in_mouse_guard() {
+        let short = st.power_down_at.take()
+            .map(|t| t.elapsed() < Duration::from_millis(800)).unwrap_or(false);
+        st.power_hold_stage = 0;
+        if short && !st.power_long_fired && !st.power_woke_screen {
+            if st.mic_streaming {
+                stop_mic(st, bridge);
+            } else if st.recorder.is_some() {
+                cancel_ptt(st);
+            }
+            if st.dictation_app == "chatgpt" {
+                bridge.send_json_line(r#"{"type":"clear_chatgpt_draft"}"#);
+            }
+        }
+        st.power_long_fired = false;
+        return true;
+    } else if st.mouse_owns_buttons() {
         return false;
     }
 
@@ -1401,6 +1547,14 @@ fn handle_key_event(
         return false;
     };
     let action = action_raw.to_string();
+
+    // A running mic must always have a stop edge, including during an approval.
+    if st.mic_streaming && st.ptt_source == Some(PttSource::Key(kev.code)) {
+        return match mic_edge(&st.dictation_app, kev.pressed, true) {
+            MicEdge::Stop => stop_mic(st, bridge),
+            _ => false,
+        };
+    }
 
     // 3. During Approval Modal, touchscreen handles [批准] / [拒绝] by default (#8),
     //    unless the key is explicitly bound to approve/deny.
@@ -1423,6 +1577,7 @@ fn handle_key_event(
 
     // If user holds both Vol+ and Vol- simultaneously, cancel PTT cleanly
     if st.volup_held && st.voldown_held {
+        if st.mic_streaming { return stop_mic(st, bridge); }
         if st.recorder.is_some() {
             cancel_ptt(st);
             return true;
@@ -1473,6 +1628,12 @@ fn handle_key_event(
         }
 
         "speak_status" | "status_tts" => false,
+
+        "ptt_mic" | "wireless_mic" | "mic" => {
+            if mic_edge(&st.dictation_app, kev.pressed, st.mic_streaming) == MicEdge::Start {
+                start_mic(st, PttSource::Key(kev.code), app_tx, bridge, recording_active)
+            } else { false }
+        }
 
         "toggle_mode" => {
             if kev.pressed && st.recorder.is_none() {
@@ -1530,6 +1691,30 @@ fn handle_ui_command(
     };
 
     match action {
+        "dictation_app" => {
+            if st.recorder.is_some() { return false; }
+            let Some(name) = val.get_str("app").and_then(valid_app) else { return false; };
+            if fs::write(DICTATION_APP, name).is_err() { return false; }
+            st.dictation_app = name.to_owned();
+            true
+        }
+        "select_mouse" => {
+            let Some(enabled) = val.get_bool("enabled") else { return false; };
+            if st.recorder.is_some() || st.volup_held || st.voldown_held || st.mouse_active {
+                return false;
+            }
+            match set_mouse_enabled(MOUSE_FLAG, enabled) {
+                Ok(()) => {
+                    st.mouse_enabled = enabled;
+                    eprintln!("[input] mouse_enabled={}", enabled);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("[input] Cannot toggle mouse: {}", e);
+                    false
+                }
+            }
+        }
         "toggle_mode" => {
             if st.recorder.is_none() {
                 toggle_wand_mode(st, bridge);
@@ -1733,6 +1918,7 @@ fn handle_ui_command(
 }
 
 fn cancel_ptt(st: &mut DaemonState) {
+    st.mic_streaming = false;
     if let Some(rec) = st.recorder.take() {
         let _ = rec.stop();
     }
@@ -1762,7 +1948,7 @@ fn start_ptt(
         }
     });
 
-    match PttRecorder::start(recording_active.clone(), rms_tx) {
+    match PttRecorder::start(recording_active.clone(), rms_tx, None) {
         Ok(rec) => {
             st.recorder = Some(rec);
             st.ptt_source = Some(source);
@@ -1780,6 +1966,93 @@ fn start_ptt(
             true
         }
     }
+}
+
+/// Host UDP port for wireless mic PCM stream (host-bridge mic_relay).
+const MIC_UDP_PORT: u16 = 8770;
+
+fn start_mic(
+    st: &mut DaemonState,
+    source: PttSource,
+    app_tx: &Sender<AppEvent>,
+    bridge: &HostBridge,
+    recording_active: &Arc<AtomicBool>,
+) -> bool {
+    if st.recorder.is_some() {
+        return false;
+    }
+    if st.transport_kind != "wifi" {
+        st.focus_text = "无线话筒需要通过 Wi-Fi 连接电脑".to_string();
+        return true;
+    };
+
+    let (rms_tx, rms_rx) = mpsc::channel::<(f32, u64)>();
+    let tx = app_tx.clone();
+    thread::spawn(move || {
+        while let Ok((rms, ms)) = rms_rx.recv() {
+            if tx.send(AppEvent::RmsTick(rms, ms)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let socket = match bridge.mic_socket(st.active_session_id, MIC_UDP_PORT) {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("[mic] cannot open wireless mic socket: {err}");
+            st.focus_text = "麦克风启动失败，请重连 Wi-Fi".to_string();
+            return true;
+        }
+    };
+    // Tell the host first so it can arm the virtual mic and press the app's dictation hotkey.
+    let mut msg = JsonBuilder::new();
+    static NEXT_RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let recording = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed).to_string();
+    let Some(key) = bridge.mic_key(st.active_session_id, &recording) else { return false; };
+    msg.str("type", "mic_start").str("app", &st.dictation_app).str("recording_id", &recording);
+    if !bridge.send_json_line(&msg.finish()) {
+        st.focus_text = "无线话筒连接已断开".to_string();
+        return true;
+    }
+
+    match PttRecorder::start(recording_active.clone(), rms_tx, Some((socket,key))) {
+        Ok(rec) => {
+            st.recorder = Some(rec);
+            st.ptt_source = Some(source);
+            st.mic_streaming = true;
+            st.rms_level = 0.08;
+            st.rec_ms = 0;
+            st.focus_text = if st.dictation_app == "skydive" {
+                "正在收音，再按音量＋结束"
+            } else { "正在收音，松开结束" }.to_string();
+            true
+        }
+        Err(e) => {
+            eprintln!("[mic] Failed to start wireless mic: {}", e);
+            let mut end = JsonBuilder::new();
+            end.str("type", "mic_end");
+            bridge.send_json_line(&end.finish());
+            st.focus_text = format!("麦克风启动失败: {}", e);
+            true
+        }
+    }
+}
+
+fn stop_mic(st: &mut DaemonState, bridge: &HostBridge) -> bool {
+    let Some(rec) = st.recorder.take() else {
+        st.mic_streaming = false;
+        return false;
+    };
+    let _ = rec.stop(); // audio was already streamed live; drop the local WAV
+    st.ptt_source = None;
+    st.mic_streaming = false;
+    st.rms_level = 0.0;
+    st.rec_ms = 0;
+    let mut msg = JsonBuilder::new();
+    msg.str("type", "mic_end");
+    bridge.send_json_line(&msg.finish());
+    st.focus_text = "无线话筒已结束".to_string();
+    true
 }
 
 fn stop_ptt_and_send(st: &mut DaemonState, bridge: &HostBridge) -> bool {
@@ -1903,6 +2176,125 @@ fn trigger_safe_poweroff(st: &mut DaemonState, stream_stop: &Arc<AtomicBool>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_buttons_follow_mode_not_tip() {
+        let mut st = DaemonState::new();
+        for enabled in [false, true, false] {
+            st.mouse_enabled = enabled;
+            for contact in [false, true, false] {
+                st.mouse_active = contact;
+                assert_eq!(st.mouse_owns_buttons(), enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn test_pen_label() {
+        let path = std::env::temp_dir().join(format!("wand-{}.txt", std::process::id()));
+        for name in ["办公用笔一二三四", "ABCd1234", "小猫A1"] {
+            save_label(&path, name).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), name);
+        }
+        for bad in ["一二三四五六七八九", "a\nb", "🐱", "<b>"] {
+            assert!(save_label(&path, bad).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "小猫A1");
+        }
+        let mut st = DaemonState::new();
+        st.pen_label = fs::read_to_string(&path).unwrap();
+        let snap = JsonValue::parse(&st.to_hud_snapshot_json()).unwrap();
+        assert_eq!(snap.get_str("pen_label"), Some("小猫A1"));
+        save_label(&path, "").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_deep_sleep_idle_guards() {
+        let mut st = DaemonState::new();
+        st.charging = false;
+        let due = st.last_activity + Duration::from_secs(300);
+        assert!(!st.deep_sleep_due(due));
+        st.screen_on = false;
+        assert!(!st.deep_sleep_due(due - Duration::from_millis(1)));
+        assert!(st.deep_sleep_due(due));
+        for field in ["charging", "tip", "mouse", "up", "down", "mic", "tts"] {
+            st.charging = field == "charging";
+            st.tip_held = field == "tip";
+            st.mouse_active = field == "mouse";
+            st.volup_held = field == "up";
+            st.voldown_held = field == "down";
+            st.mic_streaming = field == "mic";
+            st.tts_speaking = field == "tts";
+            assert!(!st.deep_sleep_due(due), "{field}");
+        }
+        st.tts_speaking = false;
+        st.power_down_at = Some(due);
+        assert!(!st.deep_sleep_due(due));
+        st.power_down_at = None;
+        st.last_resume = Some(due);
+        assert!(st.just_resumed(due));
+        assert!(!st.just_resumed(due + Duration::from_secs(2)));
+        assert!(!st.deep_sleep_due(due + Duration::from_secs(29)));
+        assert!(st.deep_sleep_due(due + Duration::from_secs(30)));
+        st.last_activity = due;
+        assert!(!st.deep_sleep_due(due + Duration::from_secs(299)));
+    }
+
+    #[test]
+    fn test_screen_idle_timeout() {
+        let mut st = DaemonState::new();
+        let t = st.last_activity;
+        assert_eq!(st.maintenance_interval(), Duration::from_millis(100));
+        assert!(!st.idle_timeout_due(t + Duration::from_millis(9999)));
+        let due = t + Duration::from_secs(10);
+        assert!(st.idle_timeout_due(due));
+        st.mouse_active = true;
+        assert!(!st.idle_timeout_due(due));
+        st.mouse_active = false;
+        st.volup_held = true;
+        assert!(!st.idle_timeout_due(due));
+        st.volup_held = false;
+        st.last_activity = due;
+        assert!(!st.idle_timeout_due(due));
+        st.screen_on = false;
+        assert!(!st.idle_timeout_due(due + Duration::from_secs(11)));
+        assert_eq!(st.maintenance_interval(), Duration::from_secs(1));
+        st.power_down_at = Some(due);
+        assert_eq!(st.maintenance_interval(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn skydive_toggles_only_on_presses() {
+        use MicEdge::*;
+        assert_eq!(mic_edge("skydive",true,false), Start);
+        assert_eq!(mic_edge("skydive",false,true), Ignore);
+        assert_eq!(mic_edge("skydive",true,true), Stop);
+        assert_eq!(mic_edge("skydive",false,false), Ignore);
+        for app in ["chatgpt","gemini","antigravity"] {
+            assert_eq!(mic_edge(app,true,false), Start);
+            assert_eq!(mic_edge(app,false,true), Stop);
+        }
+    }
+
+    #[test]
+    fn test_dictation_targets() {
+        for key in ["chatgpt", "gemini", "antigravity", "skydive"] {
+            assert_eq!(valid_app(key), Some(key));
+        }
+        assert_eq!(valid_app(""), None);
+        assert_eq!(valid_app("other"), None);
+    }
+
+    #[test]
+    fn test_mouse_flag() {
+        let path = std::env::temp_dir().join(format!("wand-mode-{}", std::process::id()));
+        let flag = path.to_str().unwrap();
+        for enabled in [false, true, true, false, false] {
+            set_mouse_enabled(flag, enabled).unwrap();
+            assert_eq!(path.is_dir(), enabled);
+        }
+    }
 
     #[test]
     fn test_key_bindings_parse_nested_and_flat() {
