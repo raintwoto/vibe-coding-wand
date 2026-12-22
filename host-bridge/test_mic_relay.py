@@ -133,6 +133,55 @@ class WirelessMicTest(unittest.TestCase):
         self.assertFalse(self.mic.begin(app="skydive")["ok"])
         self.mic._hk.tap.assert_not_called()
 
+    def test_gemini_no_audio_or_short_press_never_toggles(self):
+        self.front.return_value = "com.google.GeminiMacOS"
+        for n in (0, 7, 8):
+            self._feed_gemini(n)
+            self.assertFalse(self.mic.begin(app="gemini", audio_key=b"unit")["triggered"])
+            self.assertTrue(self.mic.end()["already"])
+            self.assertEqual(self.device, 1)
+        self.mic._hk.tap.assert_not_called()
+        self.mic._open_stream.assert_not_called()
+
+    def _feed_gemini(self, n):
+        import hmac, struct
+        def receive(timeout):
+            frames = []
+            for seq in range(n):
+                raw = b"VWM2" + struct.pack("<I", seq) + bytes(640)
+                frames.append((raw + hmac.digest(b"unit", raw, "sha256"), ("127.0.0.1", 8770)))
+            self.mic._sock = Mock()
+            self.mic._sock.recvfrom.side_effect = frames + [OSError()]
+            self.mic._udp_loop()
+            return self.mic._audio_ready.is_set()
+        self.mic._audio_ready.wait = receive
+
+    def test_gemini_two_fast_recordings_buffer_audio_and_space_all_taps(self):
+        self.front.return_value = "com.google.GeminiMacOS"
+        clock = [100.0]
+        def advance(seconds):
+            clock[0] += seconds
+        events = []
+        self.mic._hk.tap.side_effect = lambda key: events.append((key,clock[0]))
+        with patch("mic_relay.time.monotonic", side_effect=lambda: clock[0]), patch("mic_relay.time.sleep", side_effect=advance):
+            for _ in range(2):
+                self._feed_gemini(9)
+                self.assertTrue(self.mic.begin(app="gemini", audio_key=b"unit")["triggered"])
+                self.assertEqual(len(self.mic._buf), 9*640)
+                self.mic._buf.clear()
+                self.assertTrue(self.mic.end()["ok"])
+        self.assertEqual([key for key,_ in events], ["cmd+d"]*4)
+        for a,b in zip(events,events[1:]):
+            self.assertGreaterEqual(b[1]-a[1], 1.1999)
+
+    def test_gemini_focus_lost_before_stop(self):
+        self.front.return_value = "com.google.GeminiMacOS"
+        self.mic.begin(app="gemini")
+        self.mic._packets = 30
+        self.front.return_value = "com.apple.finder"
+        self.assertFalse(self.mic.end()["ok"])
+        self.mic._hk.tap.assert_called_once_with("cmd+d")
+
     def test_gemini_toggle(self):
         self.front.return_value = "com.google.GeminiMacOS"
         self.assertTrue(self.mic.begin(app="gemini")["triggered"])

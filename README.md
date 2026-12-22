@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.5/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.5</strong></a>　·　
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.6</strong></a>　·　
   <a href="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"><strong>下载 BlackHole 2ch</strong></a>　·　
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.5">版本说明</a>
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.6">版本说明</a>
 </p>
 
 <p align="center">
@@ -24,15 +24,15 @@
 
 **只需先下载 Mac 安装包。** 打开应用后，点击「安装 BlackHole ↓」即可直接下载官方 2ch 驱动。应用也内置了 USB 刷笔工具。
 
-**旧版升级需要更新两端。** 安装新版 Mac 应用后，用 USB 连接目标笔，点击「检查 USB」→「绑定或更新」。等待笔自动重启，即可使用四宫格首页和新按键。
+**从 1.3.5 升级只需更新 Mac 应用。** 笔端程序保持不变，无需重新绑定。使用 1.3.4 或更早版本的笔，请用 USB 连接后点击「检查 USB」→「绑定或更新」。
 
 | 下载 | 用途 |
 | --- | --- |
-| [**VibeWand 1.3.5** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.5/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
+| [**VibeWand 1.3.6** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
 | [**BlackHole 2ch 0.7.1** · 官方 PKG 直链](https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg) | 把笔的声音送入 Mac 听写应用。已安装 2ch 版可跳过 |
-| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.5/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
+| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
 
-[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.5/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
+[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
 
 > [!IMPORTANT]
 > VibeWand 采用本地签名，未经 Apple 公证。macOS 可能拦截首次打开，请先核对下载来源和校验值。刷写仅适用于已开启 ADB 的搜狗 S10（TR205），期间请保持供电。
@@ -73,6 +73,8 @@
 | Gemini | 按住说话，松开结束 | 回车 | ⌘D / ⌘D |
 | Antigravity | 点按开始 | 停止，独立版再按一次发送 | ⌃M / ⌃M |
 | Skydive | 点按开始 | 停止，不发送回车 | ⌘D / ⇧⌘. |
+
+**Gemini 防误触**　从 1.3.6 起，按住音量＋并收到约 180 毫秒音频后才触发听写。连续两次 ⌘D 至少间隔 1.2 秒，等待期间收到的音频会暂存。
 
 Antigravity 优先打开独立版，无法启动时尝试使用 Gemini 窗口。其他支持选择麦克风的应用可选用 BlackHole 2ch 接收声音，自动切换窗口和听写快捷键限于上表的应用。
 
