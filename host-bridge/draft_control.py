@@ -1,4 +1,4 @@
-"""Clear only the ChatGPT composer in the front window. Never send global select/delete keys."""
+"""Clear only a recognized chat composer in the front window. Never send global select/delete keys."""
 import ctypes as c
 import re
 import subprocess
@@ -20,19 +20,60 @@ def clear_draft(dry_run=False):
     return not dry_run and draft_status(clear=True) == "草稿已清空"
 
 
-def _chatgpt_pid():
-    if front_bundle_id() != "com.openai.codex":
+def _front_pid(bundle):
+    if front_bundle_id() != bundle:
         return None
     asn = subprocess.check_output(["lsappinfo", "front"], text=True, timeout=1).strip()
     info = subprocess.check_output(["lsappinfo", "info", "-only", "pid", asn], text=True, timeout=1)
+    if front_bundle_id() != bundle:
+        return None
     match = re.search(r"\bpid\s*=\s*(\d+)", info)
     return int(match[1]) if match else None
 
 
-def draft_status(*, clear=False):
-    pid = _chatgpt_pid()
+def _inside_antigravity_composer(node, parent, is_card):
+    # The Electron app also exposes code, terminal and search editors.
+    for _ in range(8):
+        node = parent(node)
+        if not node:
+            break
+        if is_card(node):
+            return True
+    return False
+
+
+def _window_composer(window, role, children, matches):
+    # Walk from the bottom of the front window, where the thread footer lives.
+    # Do not follow auxiliary windows, hidden dialogs or unrelated text inputs.
+    pending = [window]
+    for _ in range(800):
+        if not pending:
+            break
+        node = pending.pop()
+        kind = role(node)
+        if kind == "AXTextArea":
+            if matches(node):
+                return node
+        elif kind not in ("AXTextField", "AXSearchField", "AXStaticText", "AXButton",
+                          "AXMenu", "AXSheet", "AXDialog", "AXToolbar"):
+            pending.extend(children(node))
+    return None
+
+
+def focus_chatgpt():
+    return draft_status(focus_only=True) == "草稿框已聚焦"
+
+
+def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False):
+    from mic_relay import PROFILES
+    names = {"chatgpt": "ChatGPT", "gemini": "Gemini", "antigravity": "Antigravity"}
+    if target not in names:
+        return "不支持清空草稿"
+    name = names[target]
+    gemini = target == "gemini"
+    pid = _front_pid(PROFILES[target])
     if not pid:
-        return "请先切到 ChatGPT"
+        return "请先切到 " + name
     missing = "请点选草稿输入框"
     with ExitStack() as stack:
         ax = c.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
@@ -88,46 +129,86 @@ def draft_status(*, clear=False):
         def is_composer(el):
             if not same(attr(el, b"AXRole"), text_area):
                 return False
+            if target == "antigravity":
+                return _inside_antigravity_composer(
+                    el, lambda node: attr(node, b"AXParent"),
+                    lambda node: any(same(v, card) for v in items(attr(node, b"AXDOMClassList"))))
+            if gemini:
+                # Gemini's native composer has no DOM classes. Require its
+                # focused, nested scroll views in the standard chat split pane.
+                node = el
+                for role in gemini_path:
+                    node = attr(node, b"AXParent")
+                    if not same(attr(node, b"AXRole"), role):
+                        return False
+                return same(attr(window, b"AXSubrole"), standard_window)
             if not any(same(v, prose) for v in items(attr(el, b"AXDOMClassList"))):
                 return False
             parent = attr(el, b"AXParent")
             return any(cf.CFStringHasPrefix(v, body) for v in items(attr(parent, b"AXDOMClassList")))
 
+        cf.CFStringGetCString.argtypes = [ptr, ptr, c.c_long, c.c_uint32]
+        cf.CFStringGetCString.restype = c.c_bool
+
+        def role(node):
+            value = attr(node, b"AXRole")
+            buf = c.create_string_buffer(96)
+            if value and cf.CFStringGetCString(value, buf, len(buf), 0x08000100):
+                return buf.value.decode("utf-8", "replace")
+            return ""
+
         def find_editor(focus):
             if is_composer(focus):
                 return focus
-            # ChatGPT frequently reports the web view itself after dictation.
-            # Never follow a focused search box, dialog or another editor.
-            if not same(attr(focus, b"AXRole"), web_area):
+            if target != "chatgpt" or not window:
                 return None
-            pending = [focus]
-            for _ in range(400):
-                if not pending:
-                    break
-                node = pending.pop()
-                if is_composer(node):
-                    return node
-                pending.extend(items(attr(node, b"AXChildren")))
-            return None
+            if role(focus) in ("AXTextField", "AXSearchField", "AXTextArea", "AXComboBox",
+                               "AXMenuItem", "AXSheet", "AXDialog"):
+                return None
+            if list(items(attr(window, b"AXSheets"))):
+                return None
+            return _window_composer(window, role,
+                                    lambda node: items(attr(node, b"AXChildren")), is_composer)
 
         path = c.create_string_buffer(4096)
-        if not proc.proc_pidpath(pid, path, len(path)) or not path.value.endswith(b"/ChatGPT.app/Contents/MacOS/ChatGPT"):
+        if not proc.proc_pidpath(pid, path, len(path)) or not path.value.endswith(f"/{name}.app/Contents/MacOS/{name}".encode()):
             return missing
         app = own(ax.AXUIElementCreateApplication(pid))
-        text_area, web_area = string(b"AXTextArea"), string(b"AXWebArea")
+        text_area = string(b"AXTextArea")
         prose, body = string(b"ProseMirror"), string(b"ComposerLayoutBody-")
         window = attr(app, b"AXFocusedWindow")
         focus = attr(app, b"AXFocusedUIElement")
+        if gemini:
+            gemini_path = [string(v) for v in (b"AXScrollArea", b"AXScrollArea", b"AXGroup", b"AXSplitGroup")]
+            standard_window = string(b"AXStandardWindow")
+        card = string(b"surface-composer-card")
         editor = find_editor(focus)
         if not editor:
             return missing
 
-        def still_target():
+        def same_window():
             return (same(attr(app, b"AXFrontmost"), ptr.in_dll(cf, "kCFBooleanTrue"))
                     and same(attr(app, b"AXFocusedWindow"), window)
-                    and same(attr(app, b"AXFocusedUIElement"), focus)
                     and same(attr(editor, b"AXWindow"), window)
                     and is_composer(editor))
+
+        def still_target():
+            return same_window() and same(attr(app, b"AXFocusedUIElement"), editor)
+
+        if target == "chatgpt" and not same(focus, editor):
+            current = attr(app, b"AXFocusedUIElement")
+            if not same_window() or (current or focus) and not same(current, focus):
+                return missing
+            ax.AXUIElementSetAttributeValue(editor, string(b"AXFocused"), ptr.in_dll(cf, "kCFBooleanTrue"))
+            for _ in range(10):
+                if same(attr(app, b"AXFocusedUIElement"), editor):
+                    break
+                time.sleep(0.03)
+            else:
+                return missing
+            focus = editor
+        if focus_only:
+            return "草稿框已聚焦" if still_target() else missing
 
         newline = string(b"\n")
 
@@ -135,7 +216,7 @@ def draft_status(*, clear=False):
             value = attr(editor, b"AXNumberOfCharacters")
             size = c.c_long()
             if value and cf.CFNumberGetValue(value, 10, c.byref(size)):
-                return _draft_size(size.value, lambda: same(attr(editor, b"AXValue"), newline))
+                return size.value if gemini else _draft_size(size.value, lambda: same(attr(editor, b"AXValue"), newline))
             return None
 
         if not still_target():
@@ -145,16 +226,23 @@ def draft_status(*, clear=False):
             return missing
         if not size:
             return "草稿已为空"
+        if send:
+            if clear or target != "antigravity" or not same(editor, focus):
+                return missing
+            ax.CGEventCreateKeyboardEvent.argtypes = [ptr, c.c_uint16, c.c_bool]
+            ax.CGEventCreateKeyboardEvent.restype = ptr
+            ax.CGEventSetFlags.argtypes = [ptr, c.c_uint64]
+            ax.CGEventPostToPid.argtypes = [c.c_int, ptr]
+            keys = [own(ax.CGEventCreateKeyboardEvent(None, 36, down)) for down in (True, False)]
+            if not all(keys) or not still_target() or count() != size:
+                return missing
+            for event in keys:
+                ax.CGEventSetFlags(event, 0)
+                ax.CGEventPostToPid(pid, event)
+            return "已按回车"
         if not clear:
             return "草稿框已识别"
         failed = "草稿未清空，请重试"
-        if not same(focus, editor):
-            ax.AXUIElementSetAttributeValue(editor, string(b"AXFocused"), ptr.in_dll(cf, "kCFBooleanTrue"))
-            for _ in range(6):
-                time.sleep(0.03)
-                if same(attr(app, b"AXFocusedUIElement"), editor):
-                    focus = editor
-                    break
         if not still_target() or count() != size:
             return missing
 
@@ -173,7 +261,7 @@ def draft_status(*, clear=False):
             return failed
 
         # Web editors may require a real editing event. Only post Backspace
-        # to ChatGPT after reading back a full selection in the same composer.
+        # to the target process after reading back a full selection in the same composer.
         key = string(b"AXSelectedTextRange")
         selection = own(ax.AXValueCreate(4, c.byref(Range(0, size))))
         if not selection or ax.AXUIElementSetAttributeValue(editor, key, selection):

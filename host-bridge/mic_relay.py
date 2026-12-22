@@ -6,7 +6,7 @@ The pen streams raw 16 kHz mono S16_LE PCM over UDP (default :8770) while the
 "ptt_mic" key is held. Each packet is b"VWM2" + u32 LE sequence + PCM bytes + per-recording SHA256 HMAC.
 
 On mic_start the relay:
-  1. checks the frontmost app unless the pen explicitly requests direct Antigravity shortcuts;
+  1. activates the selected application and verifies foreground ownership;
   2. switches the macOS default input device to the virtual device (BlackHole);
   3. starts playing the incoming PCM into that virtual device;
   4. presses the target app's dictation hotkey.
@@ -245,6 +245,32 @@ class Hotkey:
         self.up(combo)
 
 
+PROFILES = {"chatgpt": "com.openai.codex", "gemini": "com.google.GeminiMacOS",
+            "antigravity": "com.google.antigravity", "skydive": "skydive"}
+
+
+def activate_dictation_app(app: str) -> str:
+    if app not in PROFILES:
+        raise RuntimeError("未知听写应用")
+    target = "com.openai.sky.dive" if app == "skydive" else PROFILES[app]
+    front = front_bundle_id()
+    # Only fall back to Gemini when Launch Services cannot open standalone Antigravity.
+    for bundle in ([target, PROFILES["gemini"]] if app == "antigravity" else [target]):
+        if front == bundle:
+            return bundle
+        result = subprocess.run(["/usr/bin/open", "-b", bundle], capture_output=True, timeout=3)
+        if result.returncode:
+            continue
+        for _ in range(40):
+            time.sleep(0.06)
+            if front_bundle_id() == bundle:
+                time.sleep(0.1)
+                if front_bundle_id() == bundle:
+                    return bundle
+        break
+    raise RuntimeError("无法激活 " + DEFAULT_MIC_TARGETS[PROFILES[app]]["name"])
+
+
 def front_bundle_id() -> str:
     try:
         asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True, timeout=1.5).stdout.strip()
@@ -268,7 +294,6 @@ class MicRelay:
         self._session = threading.RLock()
         self._peer = ""
         self._triggered = False
-        self._direct_hotkey = False
         self._timer = None
         self._last_rx = 0.0
         self._peak = 0
@@ -431,23 +456,17 @@ class MicRelay:
                 self._audio_key = audio_key
                 self._active = True
             try:
-                expected = {"chatgpt": "com.openai.codex", "gemini": "com.google.GeminiMacOS",
-                            "antigravity": "com.google.antigravity", "skydive": "skydive"}
-                if app and app not in expected:
-                    raise RuntimeError("未知听写应用")
-                # Antigravity can be hosted by Gemini. The explicit pen selection
-                # controls both edges without querying the foreground process.
-                self._direct_hotkey = app == "antigravity"
-                self._target_id = expected[app] if self._direct_hotkey else front_bundle_id()
+                self._target_id = activate_dictation_app(app) if app else front_bundle_id()
+                if app == "chatgpt" and self._hk.trusted():
+                    from draft_control import focus_chatgpt
+                    # Keep dictation available even if the app is still rendering.
+                    try:
+                        if not focus_chatgpt():
+                            self.log("[mic] ChatGPT composer not focused")
+                    except Exception as exc:
+                        self.log(f"[mic] ChatGPT focus failed: {exc}")
                 targets = self.targets()
-                profile = expected.get(app, self._target_id)
-                # Skydive can run in a host app. Keep its shortcut profile separate
-                # from the real bundle ID, used to check focus again on release.
-                if app == "skydive":
-                    if not self._target_id:
-                        raise RuntimeError("请先切到 Skydive")
-                elif profile != self._target_id:
-                    raise RuntimeError("请先切到 " + targets[profile]["name"])
+                profile = PROFILES.get(app, self._target_id)
                 self._target = targets.get(profile, {})
                 key = str(self._target.get("hotkey") or "").strip()
                 vdev = self._ca.find_input(str(self.config.get("mic_device", "BlackHole")))
@@ -469,7 +488,7 @@ class MicRelay:
                     self.last_error = "仅转发声音，前台应用未配置快捷键"
                 elif not self._hk.trusted():
                     self.last_error = "仅转发声音，请允许无障碍权限"
-                elif not self._direct_hotkey and front_bundle_id() != self._target_id:
+                elif front_bundle_id() != self._target_id:
                     self.last_error = "前台应用已切换"
                 else:
                     if self._target.get("mode") == "hold":
@@ -512,7 +531,13 @@ class MicRelay:
                 if self._triggered and self._hk:
                     if target.get("mode") == "hold":
                         self._hk.up(target["hotkey"])
-                    elif self._direct_hotkey or front_bundle_id() == self._target_id:
+                    elif peer and self._target_id in ("com.openai.sky.dive", PROFILES["antigravity"]):
+                        # A second physical press stops dictation, unlike an automatic disconnect.
+                        activate_dictation_app("skydive" if self._target_id == "com.openai.sky.dive" else "antigravity")
+                        if front_bundle_id() != self._target_id:
+                            raise RuntimeError("请手动停止听写")
+                        self._hk.tap(target["stop_hotkey"])
+                    elif front_bundle_id() == self._target_id:
                         self._hk.tap(target.get("stop_hotkey") or target["hotkey"])
                     else:
                         self.last_error = "应用已切换，请手动停止听写"
@@ -527,7 +552,7 @@ class MicRelay:
             return {"ok": not self.last_error, "packets": self._packets, "error": self.last_error}
 
     def _close(self) -> None:
-        self._active = self._triggered = self._direct_hotkey = False
+        self._active = self._triggered = False
         self._audio_key = b""
         if self._timer:
             self._timer.cancel()

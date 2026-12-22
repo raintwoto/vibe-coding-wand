@@ -1668,17 +1668,34 @@ class HostBridgeService:
                 await self.broadcast_console({"type": "status", "data": self.get_status_snapshot()})
             return
 
-        if msg_type == "clear_chatgpt_draft":
+        if msg_type == "send_antigravity_draft":
+            if (sys.platform != "darwin" or self.dry_run_input or msg.get("dry_run_input")
+                    or not sess.session_key or sess is not self.gateway.primary_session()
+                    or sess.device != "TR205" or sess.antigravity_ready is not True):
+                return
+            sess.antigravity_ready = False
+            from draft_control import draft_status
+            try:
+                result = await asyncio.to_thread(draft_status, target="antigravity", send=True)
+            except Exception as exc:
+                self.log_event(f"[draft] send failed: {exc}")
+                result = "草稿未发送"
+            self.hud_state["focus"] = result
+            await self.push_hud_state_to_wand(speak_text="")
+            return
+
+        if msg_type in ("clear_chatgpt_draft", "clear_gemini_draft", "clear_antigravity_draft"):
             if (sys.platform != "darwin" or self.dry_run_input or msg.get("dry_run_input")
                     or sess is not self.gateway.primary_session() or sess.device != "TR205"):
                 return
             from draft_control import draft_status
             if not sess.session_key:
                 return
+            sess.antigravity_ready = False
             self.hud_state["focus"] = "正在检查输入框"
             await self.push_hud_state_to_wand(speak_text="")
             try:
-                result = await asyncio.to_thread(draft_status, clear=True)
+                result = await asyncio.to_thread(draft_status, clear=True, target=msg_type.split("_")[1])
             except Exception as exc:
                 self.log_event(f"[draft] failed: {exc}")
                 result = "草稿未清空，请重试"
@@ -1695,6 +1712,7 @@ class HostBridgeService:
             peer = sess.peer.rsplit(":", 1)[0]
             if not sess.session_key or self.gateway.primary_session() is not sess:
                 return
+            sess.antigravity_ready = False
             if msg_type == "mic_start":
                 rid = msg.get("recording_id")
                 if not isinstance(rid, str) or not re.fullmatch("[0-9]{1,20}", rid):
@@ -1705,6 +1723,8 @@ class HostBridgeService:
                 res = await asyncio.to_thread(mic.begin, peer, str(msg.get("app", "")), audio_key)
             else:
                 res = await asyncio.to_thread(mic.end, peer)
+                sess.antigravity_ready = bool(res.get("ok") and res.get("packets")
+                                               and mic.status()["target"] == "com.google.antigravity")
                 self.hud_state["status"] = "idle"
                 self.hud_state["focus"] = "待命"
             if res.get("warning") or res.get("error"):

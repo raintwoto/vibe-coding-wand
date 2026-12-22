@@ -9,6 +9,8 @@ class WirelessMicTest(unittest.TestCase):
     def setUp(self):
         self.front = patch("mic_relay.front_bundle_id", return_value="com.openai.codex").start()
         self.addCleanup(patch.stopall)
+        self.focus = patch("draft_control.focus_chatgpt", return_value=True).start()
+        self.launch = patch("mic_relay.subprocess.run", return_value=Mock(returncode=1)).start()
         patch("mic_relay.time.sleep").start()
         self.mic = MicRelay({"mic_targets": {"com.openai.codex": {"hotkey": "shift+cmd+d", "stop_hotkey": "esc"}}}, print)
         self.mic._watch = Mock()
@@ -85,7 +87,7 @@ class WirelessMicTest(unittest.TestCase):
             np.testing.assert_array_equal(channel, np.repeat(src, 3) / 32768)
 
     def test_skydive_shortcuts(self):
-        self.front.return_value = "test.host"
+        self.front.return_value = "com.openai.sky.dive"
         self.assertTrue(self.mic.begin(app="skydive")["triggered"])
         self.mic._packets = 12
         self.assertTrue(self.mic.end()["ok"])
@@ -98,13 +100,33 @@ class WirelessMicTest(unittest.TestCase):
         self.assertEqual(Hotkey.parse("cmd+d"), [(55, 0x100000), (2, 0)])
 
     def test_skydive_focus_change(self):
-        self.front.return_value = "test.host"
+        self.front.return_value = "com.openai.sky.dive"
         self.assertTrue(self.mic.begin(app="skydive")["triggered"])
         self.front.return_value = "other.host"
         self.mic._packets = 8
         self.assertFalse(self.mic.end()["ok"])
         self.mic._hk.tap.assert_called_once_with("cmd+d")
         self.assertEqual(self.device, 1)
+
+    def test_skydive_second_press_recovers_focus(self):
+        sky = "com.openai.sky.dive"
+        self.front.return_value = sky
+        self.assertTrue(self.mic.begin(app="skydive")["triggered"])
+        self.mic._packets = 8
+        self.front.side_effect = ["com.apple.finder", sky, sky, sky]
+        self.launch.return_value.returncode = 0
+        self.assertTrue(self.mic.end("127.0.0.1")["ok"])
+        self.assertEqual(self.mic._hk.tap.call_args_list, [call("cmd+d"), call("shift+cmd+period")])
+
+    def test_antigravity_second_press_recovers_focus(self):
+        sky = "com.google.antigravity"
+        self.front.return_value = sky
+        self.assertTrue(self.mic.begin(app="antigravity")["triggered"])
+        self.mic._packets = 8
+        self.front.side_effect = ["com.apple.finder", sky, sky, sky]
+        self.launch.return_value.returncode = 0
+        self.assertTrue(self.mic.end("127.0.0.1")["ok"])
+        self.assertEqual(self.mic._hk.tap.call_args_list, [call("ctrl+m"), call("ctrl+m")])
 
     def test_skydive_no_foreground(self):
         self.front.return_value = ""
@@ -139,19 +161,38 @@ class WirelessMicTest(unittest.TestCase):
         self.assertTrue(self.mic.end()["ok"])
         self.assertEqual(self.mic._hk.tap.call_args_list, [call("ctrl+m"), call("ctrl+m")])
 
-    def test_antigravity_inside_gemini_skips_all_detection(self):
+    def test_antigravity_inside_gemini_when_standalone_missing(self):
         self.front.return_value = "com.google.GeminiMacOS"
         self.assertTrue(self.mic.begin(app="antigravity")["triggered"])
         self.mic._packets = 10
         self.assertTrue(self.mic.end()["ok"])
-        self.front.assert_not_called()
         self.assertEqual(self.mic._hk.tap.call_args_list, [call("ctrl+m"), call("ctrl+m")])
         self.assertFalse(self.mic.begin(app="chatgpt")["ok"])
-        self.front.assert_called_once()
+
+    def test_focus_before_chatgpt_dictation(self):
+        events = Mock()
+        events.attach_mock(self.focus, "focus")
+        events.attach_mock(self.mic._hk.tap, "key")
+        self.assertTrue(self.mic.begin(app="chatgpt")["triggered"])
+        self.assertEqual(events.mock_calls, [call.focus(), call.key("shift+cmd+d")])
+
+    def test_activate_before_shortcut(self):
+        for app, bundle in [("chatgpt","com.openai.codex"), ("gemini","com.google.GeminiMacOS"),
+                            ("antigravity","com.google.antigravity"), ("skydive","com.openai.sky.dive")]:
+            self.front.side_effect = ["com.apple.finder", bundle, bundle, bundle, bundle]
+            self.launch.return_value.returncode = 0
+            self.assertTrue(self.mic.begin(app=app)["triggered"])
+            self.launch.assert_called_with(["/usr/bin/open", "-b", bundle], capture_output=True, timeout=3)
+            self.mic.end()
+
+    def test_launch_without_focus_never_sends_key(self):
+        self.launch.return_value.returncode = 0
+        self.assertFalse(self.mic.begin(app="skydive")["ok"])
+        self.mic._hk.tap.assert_not_called()
 
     def test_antigravity_still_requires_accessibility(self):
+        self.front.return_value = "com.google.antigravity"
         self.mic._hk.trusted.return_value = False
         self.assertFalse(self.mic.begin(app="antigravity")["triggered"])
         self.mic.end()
-        self.front.assert_not_called()
         self.mic._hk.tap.assert_not_called()

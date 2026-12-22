@@ -13,6 +13,8 @@ Rectangle {
     property string notice: ""
     Timer { id: noticeTimer; interval: 2400; onTriggered: root.notice = "" }
     property string dictationApp: "chatgpt"
+    property bool sendReady: false
+    readonly property bool tapRecording: dictationApp === "skydive" || dictationApp === "antigravity"
     property bool showSettings: false
     property real shiftX: 0
     property real shiftY: 0
@@ -186,6 +188,7 @@ Rectangle {
                     noticeTimer.restart()
                 }
                 root.lastFocus = focusText
+                root.sendReady = !!msg.send_ready
                 root.dictationApp = msg.dictation_app || "chatgpt"
                 root.penLabel = String(msg.pen_label || "")
                 root.penSuffix = String(msg.pen_suffix || "")
@@ -252,7 +255,7 @@ Rectangle {
         Rectangle {
             id: labelBand
             z: 300
-            visible: root.penLabel !== ""
+            visible: root.penLabel !== "" && (root.showSettings || root.shutdownStage || root.recording || root.mouseActive)
             width: 170; height: 34
             color: "black"
             Text {
@@ -282,12 +285,6 @@ Rectangle {
             origin.y: 320
             yScale: root.penLabel !== "" && (root.showSettings || root.shutdownStage > 0) ? 286/320 : 1
         }
-        Loader {
-            id: home
-            anchors.fill: parent
-            visible: !root.showSettings && !root.shutdownStage
-            sourceComponent: pixelHome
-        }
         MouseArea {
             anchors.fill: parent
             enabled: home.visible
@@ -295,6 +292,12 @@ Rectangle {
             property real startY
             onPressed: { startX = mouse.x; startY = mouse.y }
             onReleased: root.swipe(mouse.x - startX, mouse.y - startY)
+        }
+        Loader {
+            id: home
+            anchors.fill: parent
+            visible: !root.showSettings && !root.shutdownStage
+            sourceComponent: root.recording || root.mouseActive ? pixelHome : launcher
         }
         Loader {
             anchors.fill: parent
@@ -314,7 +317,7 @@ Rectangle {
             x: 78; y: 308
             Repeater {
                 model: 5
-                Rectangle { x: index*3; y: Math.abs(index-2)*2; width: 3; height: 2; color: root.accent }
+                Rectangle { x: index*3; y: Math.abs(index-2)*2; width: 3; height: 2; color: "#9FFAD2" }
             }
         }
         Text {
@@ -1296,6 +1299,155 @@ Rectangle {
     }
 
     Component {
+        id: launcher
+        Rectangle {
+            id: grid
+            color: "#090C24"
+            readonly property color mint: "#9FFAD2"
+            readonly property color ink: "#FFF8E6"
+            readonly property color power: root.batteryPct <= 15 ? "#FF9498" : mint
+            // Draw live controls over the four illustrated regions of the approved artwork.
+            Item {
+                x: 5; y: 6; width: 14; height: 12
+                Repeater {
+                    model: [4, 14, 17, 0, 14, 0, 4]
+                    Row {
+                        y: index * 1.6
+                        property int bits: modelData
+                        Repeater {
+                            model: 5
+                            Rectangle {
+                                width: 3; height: 2
+                                color: parent.bits & (16 >> index) ? (root.connected ? grid.mint : "#FF909B") : "transparent"
+                            }
+                        }
+                    }
+                }
+            }
+            Text {
+                x: 23; y: 0; width: 88; height: 23
+                font.family: root.familyBold; font.pixelSize: 14; minimumPixelSize: 10
+                fontSizeMode: Text.HorizontalFit; verticalAlignment: Text.AlignVCenter
+                textFormat: Text.PlainText
+                text: root.penLabel || (root.penSuffix ? "#" + root.penSuffix : "VibeWand")
+                color: grid.ink
+            }
+            Text {
+                x: 110; width: 33; height: 23
+                verticalAlignment: Text.AlignVCenter; horizontalAlignment: Text.AlignRight
+                font.family: root.familyBold; font.pixelSize: 12; minimumPixelSize: 10
+                fontSizeMode: Text.HorizontalFit
+                text: root.batteryPct + "%"
+                color: root.batteryPct <= 15 ? grid.power : grid.ink
+            }
+            Rectangle {
+                x: 146; y: 6; width: 18; height: 11
+                color: "transparent"; border.color: grid.power; border.width: 2
+                Rectangle { x: 18; y: 3; width: 2; height: 5; color: grid.power }
+                Rectangle { x: 3; y: 3; width: Math.round(12 * Math.min(100, Math.max(root.batteryPct,0))/100); height: 5; color: grid.power }
+                Text { visible: root.batteryCharging; anchors.centerIn: parent; text: "+"; color: "#095F58"; font.bold: true; font.pixelSize: 12 }
+            }
+            Repeater {
+                model: ["ChatGPT", "Gemini", "Antigravity", "Skydive"]
+                Rectangle {
+                    id: tile
+                    readonly property string keyName: modelData.toLowerCase()
+                    readonly property bool chosen: !root.mouseEnabled && root.dictationApp === keyName
+                    x: index % 2 ? 86 : 2
+                    y: index < 2 ? 23 : 142
+                    width: 82; height: index < 2 ? 117 : 127; radius: 6
+                    color: tap.pressed ? grid.ink : chosen ? grid.mint : "#5656A4"
+                    Item {
+                        x: 2; y: 2; width: tile.width - 4; height: tile.height - 4
+                        clip: true
+                        Image {
+                            id: art
+                            x: -tile.x-2; y: -tile.y-2
+                            width: 170; height: 320
+                            sourceSize: Qt.size(340,640)
+                            source: "assets/home-grid.png"
+                            smooth: true
+                        }
+                        // Cover the proof's static checkmark with the night sky.
+                        Rectangle {
+                            visible: index === 0
+                            x: 59; y: 1; width: 18; height: 15
+                            color: "#00283A"
+                        }
+                        Text {
+                            visible: art.status === Image.Error
+                            anchors.centerIn: parent
+                            text: modelData; color: grid.ink; font.pixelSize: 12
+                        }
+                        Rectangle {
+                            visible: tile.chosen
+                            x: 57; y: 2; width: 19; height: 16; radius: 5
+                            color: "#D2122337"
+                            Repeater {
+                                model: [5,7,9,7,5,3,1]
+                                Rectangle { x: 2 + index * 2; y: modelData + 1; width: 3; height: 3; color: grid.mint }
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: 4
+                        Item {
+                            x: index % 2 ? tile.width - width : 0; y: index > 1 ? tile.height - height : 0
+                            width: 6; height: 6
+                            rotation: [0,90,270,180][index]
+                            Rectangle { width: 6; height: 6; color: grid.color }
+                            Rectangle { x: 4; width: 2; height: 2; color: tile.color }
+                            Rectangle { x: 2; y: 2; width: 4; height: 2; color: tile.color }
+                            Rectangle { y: 4; width: 4; height: 2; color: tile.color }
+                            Rectangle { x: 4; y: 4; width: 2; height: 2; color: "#141739" }
+                        }
+                    }
+                    MouseArea {
+                        id: tap
+                        anchors.fill: parent
+                        property real sx
+                        property real sy
+                        property bool dragged
+                        onPressed: { sx = mouse.x; sy = mouse.y; dragged = false }
+                        onPositionChanged: if (Math.abs(mouse.x-sx) > 12 || Math.abs(mouse.y-sy) > 12) dragged = true
+                        onReleased: {
+                            var dx = mouse.x-sx, dy = mouse.y-sy
+                            if (dragged || Math.abs(dx)>12 || Math.abs(dy)>12) {
+                                root.swipe(dx,dy)
+                                return
+                            }
+                            if (mouse.x < 0 || mouse.x >= width || mouse.y < 0 || mouse.y >= height) return
+                            if (root.recording || root.mouseActive || ws.status !== WebSocket.Open) return
+                            if (root.mouseEnabled) root.sendAction({action:"select_mouse", enabled:false})
+                            if (root.dictationApp !== tile.keyName)
+                                root.sendAction({action:"dictation_app", app:tile.keyName})
+                        }
+                    }
+                }
+            }
+            Repeater {
+                model: 2
+                Item {
+                    x: index ? 93 : 10; y: 278; width: 70; height: 25
+                    Rectangle {
+                        width: 24; height: 23; radius: 5; color: "transparent"
+                        border.color: grid.mint; border.width: 2
+                        Rectangle { anchors.centerIn: parent; width: 12; height: 3; color: grid.mint }
+                        Rectangle { anchors.centerIn: parent; visible: index === 0; width: 3; height: 12; color: grid.mint }
+                    }
+                    Text {
+                        x: 29; height: 23; verticalAlignment: Text.AlignVCenter
+                        font.family: root.familyBold; font.pixelSize: 17; color: grid.ink
+                        text: root.mouseEnabled ? (index ? "右键" : "左键")
+                             : index ? (root.tapRecording ? (root.sendReady ? "发送" : "停止") : "回车")
+                                     : (root.tapRecording ? "开始" : "说话")
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
         id: pixelHome
         Item {
             anchors.fill: parent
@@ -1486,7 +1638,7 @@ Rectangle {
                             font.pixelSize: 13
                             color: "#F6EDE0"
                             text: root.mouseEnabled ? (index === 0 ? "左键" : "右键")
-                                                    : (index === 0 ? (root.dictationApp === "skydive" ? "开始" : "说话") : "回车")
+                                                    : (index === 0 ? (root.tapRecording ? "开始" : "说话") : (root.tapRecording ? (root.sendReady ? "发送" : "停止") : "回车"))
                         }
                     }
                 }
@@ -1498,7 +1650,7 @@ Rectangle {
                 font.family: root.face
                 font.pixelSize: 16
                 color: root.accent
-                text: root.dictationApp === "skydive" ? "再按音量＋停止" : (root.recMs / 1000).toFixed(1) + " s"
+                text: root.tapRecording ? "按音量−停止" : (root.recMs / 1000).toFixed(1) + " s"
             }
         }
     }
@@ -1591,40 +1743,6 @@ Rectangle {
                                 anchors.fill: parent
                                 enabled: !root.recording && !root.mouseActive && !parent.chosen
                                 onClicked: root.sendAction({action:"select_mouse", enabled:parent.isMouse})
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    width: 156; height: 118
-                    color: root.colCard
-                    border.color: root.colCardBorder
-                    Text {
-                        x: 7; y: 3; font.family: root.face; font.pixelSize: 10
-                        color: root.colPlatinum; text: "听写应用"
-                    }
-                    Repeater {
-                        model: ["ChatGPT", "Gemini", "Antigravity", "Skydive"]
-                        Rectangle {
-                            x: index === 1 ? 80 : 6
-                            y: index < 2 ? 20 : 52 + (index - 2) * 32
-                            width: index >= 2 ? 144 : 70
-                            height: 28
-                            readonly property bool chosen: root.dictationApp === modelData.toLowerCase()
-                            readonly property color tint: [root.colCopperLight, root.colCyan, "#CCACFF", "#75FFD0"][index]
-                            color: chosen ? ["#432C24", "#223753", "#342649", "#193D32"][index] : "#11121A"
-                            border.color: chosen ? tint : root.colCardBorder
-                            Text {
-                                anchors.centerIn: parent
-                                text: modelData
-                                font.family: root.familyBold; font.pixelSize: 12
-                                color: parent.chosen ? parent.tint : root.colMuted
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                enabled: !root.recording
-                                onClicked: root.sendAction({action:"dictation_app", app:modelData.toLowerCase()})
                             }
                         }
                     }

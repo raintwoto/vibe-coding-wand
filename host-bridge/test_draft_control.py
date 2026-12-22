@@ -7,6 +7,30 @@ from server import HostBridgeService
 
 
 class DraftSize(unittest.TestCase):
+    def test_chatgpt_finds_editor_from_window(self):
+        roles = {"window":"AXWindow", "main":"AXWebArea", "chat":"AXTextArea",
+                 "search":"AXTextField", "dialog":"AXSheet", "other":"AXTextArea"}
+        tree = {"window":["main","search","dialog"], "main":["chat","other"], "dialog":["fake"]}
+        find = lambda: draft_control._window_composer("window", roles.get,
+                lambda n: tree.get(n, []), lambda n: n=="chat")
+        self.assertEqual(find(), "chat")
+        tree["main"] = ["other"]
+        self.assertIsNone(find())
+
+    def test_gemini_never_clears_chatgpt(self):
+        with patch.object(draft_control, "front_bundle_id", return_value="com.openai.codex"):
+            self.assertEqual(draft_control.draft_status(clear=True, target="gemini"), "请先切到 Gemini")
+
+    def test_antigravity_rejects_other_apps(self):
+        with patch.object(draft_control, "front_bundle_id", return_value="com.google.GeminiMacOS"):
+            self.assertEqual(draft_control.draft_status(clear=True, target="antigravity"), "请先切到 Antigravity")
+
+    def test_antigravity_requires_composer_ancestor(self):
+        parents = {"input":1, 1:2, 2:3, 3:4, 4:"card", "code":"monaco", "search":"toolbar"}
+        for node in ("input", "code", "search"):
+            self.assertEqual(draft_control._inside_antigravity_composer(
+                node, parents.get, lambda p: p == "card"), node == "input")
+
     def test_empty_paragraph_is_blank(self):
         self.assertEqual(draft_control._draft_size(1, lambda: True), 0)
 
@@ -34,6 +58,43 @@ class DraftRequests(unittest.IsolatedAsyncioTestCase):
     async def send(self):
         await HostBridgeService.handle_pen_message(self.service, self.pen, self.message)
 
+    async def test_gemini_selected_only_on_paired_request(self):
+        self.message = {"type": "clear_gemini_draft"}
+        await self.send()
+        self.status.assert_called_once_with(clear=True, target="gemini")
+        self.pen.session_key = b""
+        await self.send()
+        self.status.assert_called_once()
+
+    async def test_antigravity_selected_only_on_paired_request(self):
+        self.message = {"type": "clear_antigravity_draft"}
+        await self.send()
+        self.status.assert_called_once_with(clear=True, target="antigravity")
+        self.pen.session_key = b""
+        await self.send()
+        self.status.assert_called_once()
+
+    async def test_send_only_once_after_stop(self):
+        self.message = {"type": "send_antigravity_draft"}
+        self.pen.antigravity_ready = False
+        await self.send()
+        self.status.assert_not_called()
+        self.pen.antigravity_ready = True
+        await self.send()
+        await self.send()
+        self.status.assert_called_once_with(target="antigravity", send=True)
+
+    async def test_stop_arms_only_antigravity_without_sending(self):
+        self.pen.peer = "127.0.0.1:1234"
+        self.message = {"type": "mic_end"}
+        self.service.broadcast_console = AsyncMock()
+        self.service.mic.end.return_value = {"ok":True,"packets":10}
+        for bundle in ["com.openai.sky.dive", "com.google.antigravity"]:
+            self.service.mic.status.return_value = {"target":bundle}
+            await self.send()
+            self.assertEqual(self.pen.antigravity_ready, bundle == "com.google.antigravity")
+        self.status.assert_not_called()
+
     async def test_must_be_paired_primary_pen(self):
         self.pen.session_key = b""
         await self.send()
@@ -53,7 +114,7 @@ class DraftRequests(unittest.IsolatedAsyncioTestCase):
         await self.send()
         await self.send()
         self.assertEqual(shown, ["正在检查输入框", "草稿已清空"] * 2)
-        self.status.assert_called_with(clear=True)
+        self.status.assert_called_with(clear=True, target="chatgpt")
 
     async def test_error_never_reports_success(self):
         self.status.side_effect = OSError()

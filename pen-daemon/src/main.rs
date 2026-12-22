@@ -36,6 +36,7 @@ use transport::{HostBridge, TransportEvent};
 use tts::{sync_alsa_mixer_best_effort, AudioPlayer, DEFAULT_SPEAKER_VOLUME};
 use ws::WsHub;
 
+const SCREEN_IDLE: Duration = Duration::from_secs(30);
 const DEEP_IDLE: Duration = Duration::from_secs(300);
 const RESUME_GUARD: Duration = Duration::from_millis(1200);
 const SLEEP_RETRY: Duration = Duration::from_secs(30);
@@ -499,6 +500,7 @@ struct DaemonState {
     recorder: Option<PttRecorder>,
     ptt_source: Option<PttSource>,
     mic_streaming: bool,
+    send_ready: bool,
     rms_level: f32,
     rec_ms: u64,
     tts_speaking: bool,
@@ -567,6 +569,7 @@ impl DaemonState {
             recorder: None,
             ptt_source: None,
             mic_streaming: false,
+            send_ready: false,
             rms_level: 0.0,
             rec_ms: 0,
             tts_speaking: false,
@@ -605,7 +608,7 @@ impl DaemonState {
     fn idle_timeout_due(&self, now: Instant) -> bool {
         self.screen_on && self.recorder.is_none() && !self.mouse_active
             && !self.volup_held && !self.voldown_held && self.power_down_at.is_none()
-            && now.saturating_duration_since(self.last_activity) >= Duration::from_secs(10)
+            && now.saturating_duration_since(self.last_activity) >= SCREEN_IDLE
     }
 
     fn deep_sleep_due(&self, now: Instant) -> bool {
@@ -662,6 +665,7 @@ impl DaemonState {
             .str("mode", self.mode.as_str())
             .bool("mouse_enabled", self.mouse_enabled)
             .str("dictation_app", &self.dictation_app)
+            .bool("send_ready", self.send_ready)
             .bool("mouse_active", self.mouse_active)
             .bool("tts_speaking", self.tts_speaking)
             .str(
@@ -933,6 +937,7 @@ fn run_event_loop(
                     peer,
                 } => {
                     if st.mic_streaming && st.active_session_id != session_id { cancel_ptt(&mut st); }
+                    st.send_ready = false;
                     st.connected = true;
                     st.active_session_id = session_id;
                     st.transport_kind = transport.clone();
@@ -962,6 +967,7 @@ fn run_event_loop(
                 TransportEvent::Disconnected { session_id } => {
                     if st.active_session_id == session_id {
                         if st.mic_streaming { cancel_ptt(&mut st); }
+                        st.send_ready = false;
                         st.connected = false;
                         st.transport_kind = "offline".to_string();
                         st.host_peer.clear();
@@ -1465,13 +1471,16 @@ fn handle_host_json(
 }
 
 #[derive(Debug, PartialEq)]
-enum MicEdge { Start, Stop, Ignore }
+enum MicEdge { Start, Stop, Send, Ignore }
 
-fn mic_edge(app: &str, pressed: bool, streaming: bool) -> MicEdge {
-    match (app == "skydive", pressed, streaming) {
-        (_, true, false) => MicEdge::Start,
-        (true, true, true) | (false, false, true) => MicEdge::Stop,
-        _ => MicEdge::Ignore,
+fn mic_edge(app: &str, key: u16, pressed: bool, streaming: bool, ready: bool) -> MicEdge {
+    use MicEdge::*;
+    match (key, pressed, streaming) {
+        (KEY_VOLUMEUP, true, false) => Start,
+        (KEY_VOLUMEDOWN, true, true) if matches!(app, "skydive" | "antigravity") => Stop,
+        (KEY_VOLUMEDOWN, true, false) if app == "antigravity" && ready => Send,
+        (KEY_VOLUMEUP, false, true) if !matches!(app, "skydive" | "antigravity") => Stop,
+        _ => Ignore,
     }
 }
 
@@ -1508,6 +1517,7 @@ fn handle_key_event(
             st.ensure_screen_on();
         }
     } else if kev.code == KEY_VOLUMEDOWN {
+        if kev.pressed && st.voldown_held { return false; }
         st.voldown_held = kev.pressed;
         if kev.pressed {
             st.ensure_screen_on();
@@ -1527,6 +1537,7 @@ fn handle_key_event(
             .map(|t| t.elapsed() < Duration::from_millis(800)).unwrap_or(false);
         st.power_hold_stage = 0;
         if short && !st.power_long_fired && !st.power_woke_screen {
+            st.send_ready = false;
             if st.mic_streaming {
                 stop_mic(st, bridge);
             } else if st.recorder.is_some() {
@@ -1534,12 +1545,38 @@ fn handle_key_event(
             }
             if st.dictation_app == "chatgpt" {
                 bridge.send_json_line(r#"{"type":"clear_chatgpt_draft"}"#);
+            } else if st.dictation_app == "gemini" {
+                bridge.send_json_line(r#"{"type":"clear_gemini_draft"}"#);
+            } else if st.dictation_app == "antigravity" {
+                bridge.send_json_line(r#"{"type":"clear_antigravity_draft"}"#);
             }
         }
         st.power_long_fired = false;
         return true;
     } else if st.mouse_owns_buttons() {
         return false;
+    }
+
+    // Split recording controls consume both edges, including the release after Stop.
+    if matches!(st.dictation_app.as_str(), "skydive" | "antigravity")
+        && matches!(kev.code, KEY_VOLUMEUP | KEY_VOLUMEDOWN) {
+        return match mic_edge(&st.dictation_app, kev.code, kev.pressed, st.mic_streaming, st.send_ready) {
+            MicEdge::Start if st.approval.is_none() && !st.voldown_held => {
+                st.send_ready = false;
+                start_mic(st, PttSource::Key(kev.code), app_tx, bridge, recording_active)
+            }
+            MicEdge::Stop => {
+                let stopped = stop_mic(st, bridge);
+                st.send_ready = stopped && st.dictation_app == "antigravity";
+                stopped
+            }
+            MicEdge::Send if st.approval.is_none() && !st.volup_held => {
+                st.send_ready = false;
+                bridge.send_json_line(r#"{"type":"send_antigravity_draft"}"#);
+                true
+            }
+            _ => false,
+        };
     }
 
     // Lookup bound action for this key in default_mode
@@ -1550,7 +1587,7 @@ fn handle_key_event(
 
     // A running mic must always have a stop edge, including during an approval.
     if st.mic_streaming && st.ptt_source == Some(PttSource::Key(kev.code)) {
-        return match mic_edge(&st.dictation_app, kev.pressed, true) {
+        return match mic_edge(&st.dictation_app, KEY_VOLUMEUP, kev.pressed, true, false) {
             MicEdge::Stop => stop_mic(st, bridge),
             _ => false,
         };
@@ -1630,7 +1667,7 @@ fn handle_key_event(
         "speak_status" | "status_tts" => false,
 
         "ptt_mic" | "wireless_mic" | "mic" => {
-            if mic_edge(&st.dictation_app, kev.pressed, st.mic_streaming) == MicEdge::Start {
+            if mic_edge(&st.dictation_app, KEY_VOLUMEUP, kev.pressed, st.mic_streaming, false) == MicEdge::Start {
                 start_mic(st, PttSource::Key(kev.code), app_tx, bridge, recording_active)
             } else { false }
         }
@@ -1695,6 +1732,7 @@ fn handle_ui_command(
             if st.recorder.is_some() { return false; }
             let Some(name) = val.get_str("app").and_then(valid_app) else { return false; };
             if fs::write(DICTATION_APP, name).is_err() { return false; }
+            st.send_ready = false;
             st.dictation_app = name.to_owned();
             true
         }
@@ -1705,6 +1743,7 @@ fn handle_ui_command(
             }
             match set_mouse_enabled(MOUSE_FLAG, enabled) {
                 Ok(()) => {
+                    st.send_ready = false;
                     st.mouse_enabled = enabled;
                     eprintln!("[input] mouse_enabled={}", enabled);
                     true
@@ -2022,8 +2061,8 @@ fn start_mic(
             st.mic_streaming = true;
             st.rms_level = 0.08;
             st.rec_ms = 0;
-            st.focus_text = if st.dictation_app == "skydive" {
-                "正在收音，再按音量＋结束"
+            st.focus_text = if matches!(st.dictation_app.as_str(), "skydive" | "antigravity") {
+                "正在收音，按音量−结束"
             } else { "正在收音，松开结束" }.to_string();
             true
         }
@@ -2246,8 +2285,8 @@ mod tests {
         let mut st = DaemonState::new();
         let t = st.last_activity;
         assert_eq!(st.maintenance_interval(), Duration::from_millis(100));
-        assert!(!st.idle_timeout_due(t + Duration::from_millis(9999)));
-        let due = t + Duration::from_secs(10);
+        assert!(!st.idle_timeout_due(t + Duration::from_millis(29_999)));
+        let due = t + Duration::from_secs(30);
         assert!(st.idle_timeout_due(due));
         st.mouse_active = true;
         assert!(!st.idle_timeout_due(due));
@@ -2258,22 +2297,28 @@ mod tests {
         st.last_activity = due;
         assert!(!st.idle_timeout_due(due));
         st.screen_on = false;
-        assert!(!st.idle_timeout_due(due + Duration::from_secs(11)));
+        assert!(!st.idle_timeout_due(due + Duration::from_secs(31)));
         assert_eq!(st.maintenance_interval(), Duration::from_secs(1));
         st.power_down_at = Some(due);
         assert_eq!(st.maintenance_interval(), Duration::from_millis(100));
     }
 
     #[test]
-    fn skydive_toggles_only_on_presses() {
+    fn split_recording_buttons() {
         use MicEdge::*;
-        assert_eq!(mic_edge("skydive",true,false), Start);
-        assert_eq!(mic_edge("skydive",false,true), Ignore);
-        assert_eq!(mic_edge("skydive",true,true), Stop);
-        assert_eq!(mic_edge("skydive",false,false), Ignore);
-        for app in ["chatgpt","gemini","antigravity"] {
-            assert_eq!(mic_edge(app,true,false), Start);
-            assert_eq!(mic_edge(app,false,true), Stop);
+        for app in ["skydive", "antigravity"] {
+            assert_eq!(mic_edge(app,KEY_VOLUMEUP,true,false,false), Start);
+            assert_eq!(mic_edge(app,KEY_VOLUMEUP,false,true,false), Ignore);
+            assert_eq!(mic_edge(app,KEY_VOLUMEUP,true,true,false), Ignore);
+            assert_eq!(mic_edge(app,KEY_VOLUMEDOWN,true,true,false), Stop);
+            assert_eq!(mic_edge(app,KEY_VOLUMEDOWN,false,false,true), Ignore);
+            assert_eq!(mic_edge(app,KEY_VOLUMEDOWN,true,false,false), Ignore);
+            assert_eq!(mic_edge(app,KEY_VOLUMEDOWN,true,false,true),
+                       if app == "antigravity" { Send } else { Ignore });
+        }
+        for app in ["chatgpt","gemini"] {
+            assert_eq!(mic_edge(app,KEY_VOLUMEUP,true,false,false), Start);
+            assert_eq!(mic_edge(app,KEY_VOLUMEUP,false,true,false), Stop);
         }
     }
 
