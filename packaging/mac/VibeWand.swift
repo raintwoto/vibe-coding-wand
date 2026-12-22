@@ -39,6 +39,36 @@ private func runPen(_ action: String) -> (Bool,String) {
     @Published var message = "USB 仅在安装或恢复时需要。"
     @Published var failed = false
     @Published var driver = false
+    @Published var downloading = false
+    @Published var driverMessage = ""
+    @Published var driverError = false
+    @Published var showingADB = false
+
+    func downloadDriver() {
+        guard !downloading, !busy else { return }
+        downloading = true
+        driverError = false
+        driverMessage = "正在下载并校验 BlackHole 2ch…"
+        Task {
+            defer { downloading = false }
+            do {
+                let downloads = try FileManager.default.url(for: .downloadsDirectory,
+                    in: .userDomainMask, appropriateFor: nil, create: true)
+                let pkg = try await BlackHoleInstaller.download(to: downloads)
+                if NSWorkspace.shared.open(pkg) {
+                    driverMessage = "已保存到「下载」。请在安装器中完成安装，按提示重启。"
+                } else {
+                    driverError = true
+                    driverMessage = "无法打开安装器，请在「下载」中双击安装包。"
+                    NSWorkspace.shared.activateFileViewerSelecting([pkg])
+                }
+            } catch {
+                driverError = true
+                driverMessage = "BlackHole 2ch · " + error.localizedDescription
+            }
+        }
+    }
+
     @Published var labelDraft = ""
     @Published var savedLabel = ""
     @Published var labelSession = ""
@@ -202,13 +232,19 @@ struct Panel: View {
                 Button { link("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") } label: {
                     tag(model.trusted ? "辅助功能已开启" : "开启辅助功能 ↗",model.trusted)
                 }.buttonStyle(.plain)
-                Button { if !model.driver { link("https://existential.audio/blackhole/") } } label: {
-                    tag(model.driver ? "BlackHole 2ch" : "安装 BlackHole ↗",model.driver)
-                }.buttonStyle(.plain).disabled(model.driver)
+                Button { model.downloadDriver() } label: {
+                    tag(model.downloading ? "下载中…" : model.driver ? "BlackHole 2ch" : "安装 BlackHole ↓",model.driver)
+                }.buttonStyle(.plain).disabled(model.downloading || model.busy || model.live)
+                    .help(model.driver ? "已安装。点击重新下载安装包" : "直接下载安装包并打开 macOS 安装器")
                 Spacer()
                 if model.service {
                     Button("控制台 ↗"){link("http://127.0.0.1:8765/")}.buttonStyle(.link)
                 } else { Button("启动服务"){ model.launchBridge() } }
+            }
+            if !model.driverMessage.isEmpty {
+                Text(model.driverMessage).font(.caption)
+                    .foregroundStyle(model.driverError ? peach : Color.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
             }
             VStack(alignment:.leading,spacing:7) {
                 HStack {
@@ -234,6 +270,21 @@ struct Panel: View {
                 Label("笔端程序", systemImage:"cable.connector").font(.headline)
                 Spacer()
                 if model.busy { ProgressView().controlSize(.small) }
+                Button("如何开启 ADB？") { model.showingADB = true }
+                    .buttonStyle(.link)
+                    .popover(isPresented:$model.showingADB) {
+                        VStack(alignment:.leading,spacing:12) {
+                            Text("开启 USB 调试").font(.title3.bold())
+                            Text("搜狗 S10 · TR205 · TMOS 1.5.1").foregroundStyle(blue)
+                            Text("1. 正常开机，在原厂系统打开「设置」→「关于本机」，核对型号和版本。")
+                            Text("2. 快速连点「序列号」，出现 9 位数字键盘后输入工程口令。")
+                            Text("741258963").font(.title2.monospacedDigit().bold()).textSelection(.enabled)
+                            Text("3. 打开「ADB 调试」或「USB 调试」，用 USB-C 数据线将这一支笔直连 Mac。")
+                            Text("4. 点击「检查 USB」，看到环境检查通过后再绑定。")
+                            Text("此固件的 ADB 具有 root 权限，请只连接可信电脑。")
+                                .font(.caption).foregroundStyle(peach)
+                        }.padding(20).frame(width:340).fixedSize(horizontal:false,vertical:true)
+                    }
                 Button("检查 USB"){model.pen("check")}.disabled(model.busy || model.live)
             }
             HStack {

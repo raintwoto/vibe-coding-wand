@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run([res/'runtime/bin/WandBridge','-B','-s',res/'start.py','--self-test'],env=env,check=True)
 if '--prepare' in sys.argv: sys.exit()
 meta=dict(CFBundleIdentifier='local.vibewand.desktop', CFBundleName='VibeWand',CFBundleDisplayName='VibeWand',
-    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.3',CFBundleVersion='8',
+    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.4',CFBundleVersion='9',
     LSMinimumSystemVersion='14.0',CFBundleIconFile='Wand', NSHighResolutionCapable=True,
     NSMicrophoneUsageDescription='连接词典笔无线麦克风并转发听写音频。', NSLocalNetworkUsageDescription='发现并连接同一 Wi-Fi 上的 TR205 词典笔。',
     NSAppleEventsUsageDescription='响应笔的按键以控制前台听写应用。')
@@ -73,6 +73,6 @@ with tempfile.TemporaryDirectory() as td:
         return tag.encode()+struct.pack(">I",len(data)+8)+data
     entries = [('icp4','16x16'),('icp5','32x32'),('icp6','32x32@2x'),('ic07','128x128'),('ic08','256x256'),('ic09','512x512'),('ic10','512x512@2x')]
     (res/'Wand.icns').write_bytes(chunk('icns',b''.join(chunk(tag,(icons/('icon_'+name+'.png')).read_bytes()) for tag,name in entries)))
-run('swiftc','-parse-as-library','-target','arm64-apple-macosx14.0','-O','-module-cache-path','/tmp/vibe-swift-cache','packaging/mac/VibeWand.swift','-o',bin/'VibeWand')
+run('swiftc','-parse-as-library','-target','arm64-apple-macosx14.0','-O','-module-cache-path','/tmp/vibe-swift-cache','packaging/mac/VibeWand.swift','packaging/mac/BlackHoleInstaller.swift','-o',bin/'VibeWand')
 run('codesign','--force','--sign','-',app)
 run('codesign','--verify','--strict',app)
