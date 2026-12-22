@@ -1,35 +1,80 @@
-# VibeWand 1.3.3 · Mac 无线听写与笔鼠
+<h1 align="center">VibeWand</h1>
 
-将搜狗糖猫词典笔 S10（TR205）用作 Mac 的无线麦克风和光学笔鼠。适用于 **Apple 芯片 Mac、macOS 14 及以上**。本项目基于 [DocWorkBox/vibe-coding-wand](https://github.com/DocWorkBox/vibe-coding-wand/tree/f41acacaee70bcbc13d2079abcacf71ad161918c)，保留上游 [MIT 许可证](LICENSE)。
+<p align="center">
+  <strong>用搜狗 S10 词典笔，在 Mac 上说话打字、移动光标。</strong><br>
+  TR205　·　Apple 芯片 Mac　·　macOS 14 及以上
+</p>
 
-[下载 Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/VibeWand-Mac.dmg) · [独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/TR205-USB.zip) · [版本说明与校验值](https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.3)
+<p align="center">
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.3</strong></a>　·　
+  <a href="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"><strong>下载 BlackHole 2ch</strong></a>　·　
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.3">版本说明</a>
+</p>
 
-## 第一次使用
+<p align="center">
+  <img src="docs/images/vibewand/voice.png" width="25%" alt="笔端听写待机界面，像素小猫下方显示 Skydive 和按键提示">
+  <img src="docs/images/vibewand/mac.png" width="43.4%" alt="Mac 主窗口，查看 Wi-Fi 连接、电量、权限和标签，通过 USB 绑定或更新笔">
+  <img src="docs/images/vibewand/mouse.png" width="25%" alt="笔鼠模式，像素小老鼠下方显示压下笔尖移动和左右键提示">
+</p>
 
-1. 安装 [BlackHole 2ch](https://existential.audio/blackhole/)，退出旧版应用和独立语音桥。
-2. 打开 DMG，将 VibeWand 拖入「应用程序」。本版本采用本地签名，未经 Apple 公证，macOS 可能拦截首次打开。请先核对下载来源和 SHA-256。
-3. 打开 VibeWand，按系统提示为它开启辅助功能和本地网络访问。目标听写应用需要麦克风权限。更新后若无法触发按键，请复查辅助功能授权。
-4. 只连接一支已开启 ADB 的 TR205。点击「检查 USB」和「绑定或更新」，等待自动重启。DMG 已包含笔端安装工具，无需另下 ZIP。刷写期间请保持供电。
-5. 在笔上上滑打开设置，连接 Mac 所在的可信 Wi-Fi，选择话筒和听写应用。点击目标输入框后再开始说话。
+<p align="center"><sub>听写待机　·　Mac 控制面板　·　笔鼠模式<br>界面由 1.3.3 源码渲染，标签、设备编号和电量为示例。</sub></p>
 
-每台 Mac 只绑定一支笔。重新安装会替换双方原有绑定。笔通过子网广播和 Bonjour 寻找已配对的 Mac，不需要固定 IP。网络须允许设备互访，配对提供身份校验，音频传输未加密。
+## 下载安装
 
-## 听写按键
+第一次使用请下载前两项。Mac 应用内置刷笔工具，另有独立 USB 包可供维护。
 
-| 应用 | 音量＋操作 | 开始 | 停止 |
+| 下载 | 用途 |
+| --- | --- |
+| [**VibeWand 1.3.3** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
+| [**BlackHole 2ch 0.7.1** · 官方 PKG 直链](https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg) | 把笔的声音送入 Mac 听写应用。已安装 2ch 版可跳过 |
+| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
+
+[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.3/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
+
+> [!IMPORTANT]
+> VibeWand 采用本地签名，未经 Apple 公证。macOS 可能拦截首次打开，请先核对下载来源和校验值。刷写仅适用于已开启 ADB 的搜狗 S10（TR205），期间请保持供电。
+
+## 第一次听写
+
+1. **准备 Mac**　安装 BlackHole 2ch，按提示重启。退出旧版应用和独立语音桥，将 DMG 中的 VibeWand 拖到「应用程序」。
+2. **开启权限**　打开 VibeWand，按提示允许辅助功能和本地网络访问。请允许接收听写的应用使用麦克风。更新后若按键无响应，请复查辅助功能授权。
+3. **用 USB 绑定**　只连接一支笔，点击「检查 USB」→「绑定或更新」，等待笔自动重启。绑定完成后可拔掉数据线。
+4. **连接 Wi-Fi**　在笔上向上滑动打开设置，连接 Mac 所在的 Wi-Fi，选择「话筒」和听写应用。Mac 显示「词典笔已连接」后，点进目标输入框即可开始。
+
+## 听写和笔鼠
+
+<p align="center">
+  <img src="docs/images/vibewand/settings.png" width="170" alt="笔端上滑设置，选择话筒或笔鼠及四种听写应用">　　
+  <img src="docs/images/vibewand/live.png" width="170" alt="Skydive 正在收音，小猫张嘴、音量条起伏，底部提示再按音量加停止">
+</p>
+
+<p align="center"><sub>上滑选择输入模式与应用　·　Skydive 持续收音</sub></p>
+
+笔会把声音传到 Mac，再用快捷键启动目标应用自带的听写。**Skydive 点按开始、再按停止，其余应用按住说话。**
+
+| 应用 | 音量＋操作 | 开始快捷键 | 停止快捷键 |
 | --- | --- | --- | --- |
-| ChatGPT | 按住说话，松开结束 | ⇧⌘D | Esc |
-| Gemini | 按住说话，松开结束 | ⌘D | ⌘D |
-| Antigravity | 按住说话，松开结束 | ⌃M | ⌃M |
-| Skydive | 点一下开始，再点一下停止 | ⌘D | ⇧⌘. |
+| ChatGPT | 按住说话，松开结束 | <kbd>⇧⌘D</kbd> | <kbd>Esc</kbd> |
+| Gemini | 按住说话，松开结束 | <kbd>⌘D</kbd> | <kbd>⌘D</kbd> |
+| Antigravity | 按住说话，松开结束 | <kbd>⌃M</kbd> | <kbd>⌃M</kbd> |
+| Skydive | 点一下开始，松手继续说，再点一下停止 | <kbd>⌘D</kbd> | <kbd>⇧⌘.</kbd> |
 
-Skydive 松开后会继续收音。Skydive 和 Antigravity 可在宿主应用中使用，操作时请保持目标窗口和标签页在前台。音量−发送回车。亮屏短按电源键可在 ChatGPT 模式清空当前草稿。
+Skydive 和 Antigravity 可在宿主应用中使用。请保持目标窗口和标签页在前台。Skydive 录音期间若切换应用，需返回原应用手动停止。
 
-在设置中切换笔鼠模式，音量＋和音量−对应左键和右键。Mac 端可设置笔的标签。闲置 10 秒关闭背光，使用电池时闲置 5 分钟深睡，按电源键或按压笔尖唤醒。
+- **回车与清空**　听写模式下，音量−发送回车。ChatGPT 模式下，亮屏短按电源键清空当前输入框的草稿，保留已发送消息。
+- **笔鼠**　切换到「笔鼠」，压下笔尖移动光标。音量＋是左键，音量−是右键。
+- **标签与省电**　在 Mac 上输入 1–8 个汉字、字母或数字，点「保存到笔」。标签在亮屏时常显。闲置 10 秒关闭背光，按任意实体键唤醒。电池供电时闲置 5 分钟进入深睡，按电源键或压下笔尖唤醒。
 
-详见[快速开始](packaging/快速开始.txt)与[刷写和恢复说明](packaging/pen/使用说明.txt)。本分支使用独立配对协议，请使用同一版本的 Mac 和笔端安装包。上游的旧版刷写脚本不执行本版 USB 配对。
+## 同一 Wi-Fi 下使用多套设备
 
-## 从源码构建
+每台 Mac 用 USB 绑定自己的笔。重新绑定会替换双方的旧绑定。换网后，笔会通过子网广播和 Bonjour 自动寻找已绑定的 Mac，无需填写 IP 地址。
+
+如果连不上，请先确认两端处于同一局域网，且路由器允许设备互访。访客网络的客户端隔离可能阻止连接。配对会校验设备身份，音频传输未加密，请使用可信网络。
+
+更多操作见[快速开始](packaging/快速开始.txt)。本分支使用独立配对协议，请使用配套的 Mac 和笔端安装包。上游的旧版刷写脚本不执行本版 USB 配对。
+
+<details>
+<summary><strong>从源码构建</strong></summary>
 
 构建在 Apple 芯片 Mac 上进行。需要 Xcode 命令行工具、python.org 的 Python 3.12 Framework、Rust 和 rustup。准备好以下目录后运行打包脚本。
 
@@ -47,3 +92,9 @@ bash packaging/release.sh --runtime
 ```
 
 安装包和 SHA-256 清单位于 `dist/`。配对信息仅在用户绑定时生成，不应提交到仓库。
+
+</details>
+
+---
+
+基于 [DocWorkBox/vibe-coding-wand](https://github.com/DocWorkBox/vibe-coding-wand/tree/f41acacaee70bcbc13d2079abcacf71ad161918c) 开发，感谢原项目贡献者。沿用 [MIT 许可证](LICENSE)。
