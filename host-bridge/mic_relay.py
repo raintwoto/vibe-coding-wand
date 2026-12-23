@@ -20,6 +20,8 @@ from __future__ import annotations
 import ctypes
 import hmac
 import ctypes.util
+import re
+from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -28,6 +30,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+from skydive_voice import set_voice
 
 MAGIC = b"VWM2"
 SRC_RATE = 16000
@@ -160,6 +163,8 @@ class Hotkey:
         self.cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
         self.cg.CGEventSetType.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         self.cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        self.cg.CGEventPostToPid.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        self.cg.CGEventPostToPid.restype = None
         self.cg.CFRelease.argtypes = [ctypes.c_void_p]
         self.cg.AXIsProcessTrusted.restype = ctypes.c_bool
 
@@ -232,6 +237,32 @@ class Hotkey:
             else:
                 self._post(code, False, flags, False)
 
+    def tap_skydive(self, combo: str, pid: int) -> None:
+        # A floating panel may yield focus between key down and key up.
+        # Address both events to the same process, never to the global HID tap.
+        keys = self.parse(combo)
+        if not pid or keys[-1][1] or any(not mask for _, mask in keys[:-1]):
+            raise RuntimeError("Skydive 快捷键无效")
+        flags = 0
+        for _, mask in keys[:-1]:
+            flags |= mask
+        events = []
+        try:
+            for down in (True, False):
+                event = self.cg.CGEventCreateKeyboardEvent(None, keys[-1][0], down)
+                if not event:
+                    raise RuntimeError("无法创建 Skydive 按键")
+                events.append(event)
+                self.cg.CGEventSetFlags(event, flags)
+            if front_skydive_pid() != pid:
+                raise RuntimeError("Skydive 已失去焦点，请重试")
+            self.cg.CGEventPostToPid(pid, events[0])
+            time.sleep(0.05)
+            self.cg.CGEventPostToPid(pid, events[1])
+        finally:
+            for event in events:
+                self.cg.CFRelease(event)
+
     def tap(self, combo: str) -> None:
         # Send the dictation shortcut as a single chord. Standalone flagsChanged
         # events can put the composer into keyboard-focus mode before the shortcut arrives.
@@ -251,16 +282,60 @@ PROFILES = {"chatgpt": "com.openai.codex", "gemini": "com.google.GeminiMacOS",
             "antigravity": "com.google.antigravity", "skydive": "skydive"}
 
 
+SKYDIVE = "com.openai.sky.dive"
+
+
+def front_skydive_pid() -> Optional[int]:
+    # Skydive can have only nonstandard floating panels. Do not require
+    # a normal layer-zero window or rely on a partial match of the app name.
+    try:
+        asn = subprocess.check_output(["/usr/bin/lsappinfo", "front"], text=True, timeout=1).strip()
+        if not asn:
+            return None
+        out = subprocess.check_output(["/usr/bin/lsappinfo", "info", "-only", "bundleid",
+                                       "-only", "pid", "-only", "executablepath", asn],
+                                      text=True, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if '(in front)' not in out or f'bundleID="{SKYDIVE}"' not in out:
+        return None
+    if not re.search(r'executable path="[^"]*/Skydive[.]app/Contents/MacOS/Skydive"', out):
+        return None
+    match = re.search(r'\bpid\s*=\s*([1-9][0-9]*)\b', out)
+    return int(match[1]) if match else None
+
+
+def lock_skydive_focus(expected=None, activate=True) -> int:
+    # Retry only activation. A second Cmd+D could toggle the recording off.
+    for attempt in range(2):
+        pid = front_skydive_pid()
+        if pid and expected and pid != expected:
+            raise RuntimeError("Skydive 已重启，请检查录音状态")
+        if pid:
+            time.sleep(0.15)
+            if front_skydive_pid() == pid:
+                return pid
+        if not activate or attempt:
+            break
+        activate_dictation_app("skydive")
+    raise RuntimeError("请先切到 Skydive")
+
+
 def activate_dictation_app(app: str) -> str:
     if app not in PROFILES:
         raise RuntimeError("未知听写应用")
-    target = "com.openai.sky.dive" if app == "skydive" else PROFILES[app]
+    target = SKYDIVE if app == "skydive" else PROFILES[app]
     front = front_bundle_id()
     # Only fall back to Gemini when Launch Services cannot open standalone Antigravity.
     for bundle in ([target, PROFILES["gemini"]] if app == "antigravity" else [target]):
         if front == bundle:
             return bundle
-        result = subprocess.run(["/usr/bin/open", "-b", bundle], capture_output=True, timeout=3)
+        command = ["/usr/bin/open", "-b", bundle]
+        if app == "skydive":
+            installed = Path.home() / ".codex/skydive/Skydive.app"
+            if (installed / "Contents/MacOS/Skydive").is_file():
+                command = ["/usr/bin/open", str(installed)]
+        result = subprocess.run(command, capture_output=True, timeout=3)
         if result.returncode:
             continue
         for _ in range(40):
@@ -296,6 +371,7 @@ class MicRelay:
         self._session = threading.RLock()
         self._audio_ready = threading.Event()
         self._received_bytes = 0
+        self._sky_pid = None
         self._toggle_app = ""
         self._toggle_next = {}
         self._peer = ""
@@ -479,10 +555,11 @@ class MicRelay:
                 self._audio_key = audio_key
                 self._active = True
             try:
-                self._toggle_app = app if app in ("gemini", "antigravity") else ""
+                self._sky_pid = None
+                self._toggle_app = app if app in ("gemini", "antigravity", "skydive") else ""
                 # The UDP thread is already capturing. An empty or accidental tap
                 # must never toggle dictation or change the system input device.
-                if self._toggle_app and audio_key and not self._audio_ready.wait(0.65):
+                if self._toggle_app in ("gemini", "antigravity") and audio_key and not self._audio_ready.wait(0.65):
                     self.last_error = "请按住说话" if self._packets else "未收到词典笔音频"
                     self.log(f"[mic] {app} skipped packets={self._packets}")
                     self._close()
@@ -526,6 +603,13 @@ class MicRelay:
                     self.last_error = "仅转发声音，前台应用未配置快捷键"
                 elif not self._hk.trusted():
                     self.last_error = "仅转发声音，请允许无障碍权限"
+                elif app == "skydive":
+                    self._sky_pid = lock_skydive_focus()
+                    pid = self._sky_pid
+                    state = set_voice(pid, True, front_skydive_pid, lambda: self._hk.tap_skydive(key,pid))
+                    self._triggered = True
+                    self._toggle_next["skydive"] = time.monotonic() + TOGGLE_GAP
+                    self.log(f"[mic] Skydive start {state} pid={self._sky_pid}")
                 elif front_bundle_id() != self._target_id:
                     self.last_error = "前台应用已切换"
                 else:
@@ -568,11 +652,17 @@ class MicRelay:
                 target = self._target or {}
                 if self._triggered and self._hk:
                     self._wait_for_toggle()
-                    if target.get("mode") == "hold":
+                    if self._sky_pid:
+                        pid = lock_skydive_focus(self._sky_pid, activate=bool(peer))
+                        state = set_voice(pid, False, front_skydive_pid,
+                                          lambda: self._hk.tap_skydive(target["stop_hotkey"],pid))
+                        self._toggle_next["skydive"] = time.monotonic() + TOGGLE_GAP
+                        self.log(f"[mic] Skydive stop {state} pid={pid}")
+                    elif target.get("mode") == "hold":
                         self._hk.up(target["hotkey"])
-                    elif peer and self._target_id in ("com.openai.sky.dive", PROFILES["antigravity"]):
+                    elif peer and self._target_id == PROFILES["antigravity"]:
                         # A second physical press stops dictation, unlike an automatic disconnect.
-                        activate_dictation_app("skydive" if self._target_id == "com.openai.sky.dive" else "antigravity")
+                        activate_dictation_app("antigravity")
                         if front_bundle_id() != self._target_id:
                             raise RuntimeError("请手动停止听写")
                         self._tap(target["stop_hotkey"])

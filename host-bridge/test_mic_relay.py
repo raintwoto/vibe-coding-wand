@@ -9,6 +9,9 @@ class WirelessMicTest(unittest.TestCase):
     def setUp(self):
         self.front = patch("mic_relay.front_bundle_id", return_value="com.openai.codex").start()
         self.addCleanup(patch.stopall)
+        patch("skydive_voice._voice_item",return_value=None).start()
+        self.sky_pid = patch("mic_relay.front_skydive_pid", return_value=991).start()
+        patch("mic_relay.Path.is_file", return_value=False).start()
         patch("draft_control.draft_status", return_value="草稿框已聚焦").start()
         self.focus = patch("draft_control.focus_chatgpt", return_value=True).start()
         self.launch = patch("mic_relay.subprocess.run", return_value=Mock(returncode=1)).start()
@@ -92,7 +95,7 @@ class WirelessMicTest(unittest.TestCase):
         self.assertTrue(self.mic.begin(app="skydive")["triggered"])
         self.mic._packets = 12
         self.assertTrue(self.mic.end()["ok"])
-        self.assertEqual(self.mic._hk.tap.call_args_list, [call("cmd+d"), call("shift+cmd+period")])
+        self.assertEqual(self.mic._hk.tap_skydive.call_args_list, [call("cmd+d",991), call("shift+cmd+period",991)])
         hk = Hotkey.__new__(Hotkey)
         hk._post = Mock()
         hk.tap("shift+cmd+period")
@@ -104,9 +107,10 @@ class WirelessMicTest(unittest.TestCase):
         self.front.return_value = "com.openai.sky.dive"
         self.assertTrue(self.mic.begin(app="skydive")["triggered"])
         self.front.return_value = "other.host"
+        self.sky_pid.return_value = None
         self.mic._packets = 8
         self.assertFalse(self.mic.end()["ok"])
-        self.mic._hk.tap.assert_called_once_with("cmd+d")
+        self.mic._hk.tap_skydive.assert_called_once_with("cmd+d",991)
         self.assertEqual(self.device, 1)
 
     def test_skydive_second_press_recovers_focus(self):
@@ -114,10 +118,44 @@ class WirelessMicTest(unittest.TestCase):
         self.front.return_value = sky
         self.assertTrue(self.mic.begin(app="skydive")["triggered"])
         self.mic._packets = 8
+        self.sky_pid.side_effect = [None,991,991]
         self.front.side_effect = ["com.apple.finder", sky, sky, sky]
         self.launch.return_value.returncode = 0
         self.assertTrue(self.mic.end("127.0.0.1")["ok"])
-        self.assertEqual(self.mic._hk.tap.call_args_list, [call("cmd+d"), call("shift+cmd+period")])
+        self.assertEqual(self.mic._hk.tap_skydive.call_args_list, [call("cmd+d",991), call("shift+cmd+period",991)])
+
+    def test_skydive_relaunch_blocks_stop(self):
+        self.front.return_value = "com.openai.sky.dive"
+        self.assertTrue(self.mic.begin(app="skydive")["triggered"])
+        self.sky_pid.return_value = 992
+        self.mic._packets = 9
+        self.assertFalse(self.mic.end("127.0.0.1")["ok"])
+        self.mic._hk.tap_skydive.assert_called_once_with("cmd+d",991)
+        self.mic._hk.tap.assert_not_called()
+        self.assertEqual(self.device,1)
+
+    def test_skydive_chords_are_addressed_to_one_process(self):
+        hk = Hotkey.__new__(Hotkey)
+        hk.cg = Mock()
+        hk.cg.CGEventCreateKeyboardEvent.side_effect = [1,2,3,4,5,6]
+        hk.tap_skydive("cmd+d",991)
+        hk.tap_skydive("shift+cmd+period",991)
+        self.sky_pid.return_value = None
+        with self.assertRaises(RuntimeError):
+            hk.tap_skydive("cmd+d",991)
+        self.assertEqual(hk.cg.CGEventPostToPid.call_args_list,[call(991,n) for n in range(1,5)])
+        self.assertEqual(hk.cg.CGEventSetFlags.call_args_list[:4],
+                         [call(1,0x100000),call(2,0x100000),call(3,0x120000),call(4,0x120000)])
+        hk.cg.CGEventPost.assert_not_called()
+        self.assertEqual(hk.cg.CFRelease.call_count,6)
+
+    def test_skydive_unstable_focus_never_posts(self):
+        self.front.return_value = "com.openai.sky.dive"
+        self.sky_pid.side_effect = [991,None,991,None]
+        self.assertFalse(self.mic.begin(app="skydive")["ok"])
+        self.mic._hk.tap_skydive.assert_not_called()
+        self.mic._hk.tap.assert_not_called()
+        self.assertEqual(self.device,1)
 
     def test_antigravity_second_press_recovers_focus(self):
         sky = "com.google.antigravity"
@@ -274,3 +312,35 @@ class WirelessMicTest(unittest.TestCase):
         self.assertFalse(self.mic.begin(app="antigravity")["triggered"])
         self.mic.end()
         self.mic._hk.tap.assert_not_called()
+
+class SkyVoiceTests(unittest.TestCase):
+    def check(self, states, wanted, front=789):
+        from skydive_voice import set_voice
+        self.press = Mock()
+        self.fallback = Mock()
+        def menu(pid, visit):
+            self.assertEqual(pid,789)
+            return visit(states.pop(0),self.press)
+        with patch("skydive_voice._voice_item",side_effect=menu),patch("skydive_voice.time.sleep"):
+            return set_voice(789,wanted,lambda:front,self.fallback)
+
+    def test_confirm_both_actions(self):
+        for wanted in (True,False):
+            self.assertEqual(self.check([not wanted,not wanted,wanted],wanted),"confirmed")
+            self.press.assert_called_once()
+            self.fallback.assert_not_called()
+
+    def test_no_double_toggle(self):
+        for wanted in (True,False):
+            self.assertEqual(self.check([wanted],wanted),"already")
+            self.press.assert_not_called()
+            self.fallback.assert_not_called()
+
+    def test_unconfirmed_and_focus_switch(self):
+        with self.assertRaises(RuntimeError):
+            self.check([True]*19,False)
+        self.press.assert_called_once()
+        self.fallback.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            self.check([False],True,123)
+        self.press.assert_not_called()
