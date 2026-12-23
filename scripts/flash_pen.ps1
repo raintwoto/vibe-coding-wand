@@ -83,6 +83,7 @@ Write-Host "[flash_pen] Pushing binaries, UI, scripts & assets ..." -ForegroundC
 & $AdbExe -s $Serial push $DaemonBin /userdata/vibewand/vibewandd.new
 & $AdbExe -s $Serial push $MouseBin /userdata/vibewand/penmoused.new
 & $AdbExe -s $Serial push (Join-Path $RepoRoot "pen-ui\Main.qml") /userdata/vibewand/Main.qml
+& $AdbExe -s $Serial push (Join-Path $RepoRoot "pen-ui\PixelKey.qml") /userdata/vibewand/PixelKey.qml
 & $AdbExe -s $Serial push (Join-Path $RepoRoot "pen-ui\PetAvatar.qml") /userdata/vibewand/PetAvatar.qml
 
 Get-ChildItem (Join-Path $RepoRoot "pen-ui\assets") -File | ForEach-Object {

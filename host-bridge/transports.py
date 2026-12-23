@@ -87,6 +87,8 @@ class PenSession:
     pen_suffix: str = ""
     label_request: str = ""
     antigravity_ready: bool = False
+    send_id: str = ""
+    recording_window: Optional[tuple] = None
     session_key: bytes = field(default=b"", repr=False)
     label_result: Optional[asyncio.Future] = None
 

@@ -8,6 +8,7 @@ for project in pen-daemon pen-mouse; do
 done
 (cd host-bridge && ../.venv/bin/python -m unittest test_mic_relay test_draft_control test_pen_label test_pairing)
 python3 packaging/mac/build.py "$@"
+python3 packaging/test_update.py
 python3 packaging/test_flash.py
 python3 packaging/test_runtime.py
 codesign --verify --deep --strict dist/VibeWand.app

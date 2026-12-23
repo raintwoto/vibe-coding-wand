@@ -31,6 +31,46 @@ def _front_pid(bundle):
     return int(match[1]) if match else None
 
 
+def antigravity_window():
+    """Return the front Antigravity PID and window number without reading window titles."""
+    pid = _front_pid("com.google.antigravity")
+    if not pid:
+        return None
+    cg = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cf = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    ptr = c.c_void_p
+    cg.CGWindowListCopyWindowInfo.argtypes = [c.c_uint32, c.c_uint32]
+    cg.CGWindowListCopyWindowInfo.restype = ptr
+    cf.CFArrayGetCount.argtypes = [ptr]
+    cf.CFArrayGetCount.restype = c.c_long
+    cf.CFArrayGetValueAtIndex.argtypes = [ptr, c.c_long]
+    cf.CFArrayGetValueAtIndex.restype = ptr
+    cf.CFDictionaryGetValue.argtypes = [ptr, ptr]
+    cf.CFDictionaryGetValue.restype = ptr
+    cf.CFNumberGetValue.argtypes = [ptr, c.c_int, ptr]
+    cf.CFNumberGetValue.restype = c.c_bool
+    cf.CFRelease.argtypes = [ptr]
+    def number(row, key):
+        value = cf.CFDictionaryGetValue(row, ptr.in_dll(cg, key))
+        out = c.c_long()
+        if value and cf.CFNumberGetValue(value, 10, c.byref(out)):
+            return out.value
+    windows = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
+    if not windows:
+        return None
+    try:
+        for i in range(cf.CFArrayGetCount(windows)):
+            row = cf.CFArrayGetValueAtIndex(windows, i)
+            if number(row, "kCGWindowLayer") != 0:
+                continue
+            if number(row, "kCGWindowOwnerPID") != pid:
+                return None
+            ident = number(row, "kCGWindowNumber")
+            return (pid, ident) if ident else None
+    finally:
+        cf.CFRelease(windows)
+
+
 def _inside_antigravity_composer(node, parent, is_card):
     # The Electron app also exposes code, terminal and search editors.
     for _ in range(8):
@@ -60,15 +100,29 @@ def _window_composer(window, role, children, matches):
     return None
 
 
+def _manual_return_allowed(role, has_sheet):
+    if has_sheet or role not in ("AXApplication", "AXWindow", "AXWebArea", "AXGroup", ""):
+        return False
+    try:
+        return subprocess.check_output(
+            ["/usr/bin/defaults", "read", "local.vibewand.desktop", "AntigravityWindowReturn"],
+            stderr=subprocess.DEVNULL, text=True, timeout=1).strip() == "1"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def focus_chatgpt():
     return draft_status(focus_only=True) == "草稿框已聚焦"
 
 
-def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False):
+def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False, expected_window=None):
     from mic_relay import PROFILES
     names = {"chatgpt": "ChatGPT", "gemini": "Gemini", "antigravity": "Antigravity"}
     if target not in names:
         return "不支持清空草稿"
+    if send and (target != "antigravity" or clear or focus_only or not expected_window
+                 or antigravity_window() != expected_window):
+        return "请回到原录音窗口"
     name = names[target]
     gemini = target == "gemini"
     pid = _front_pid(PROFILES[target])
@@ -160,6 +214,13 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False)
         def find_editor(focus):
             if is_composer(focus):
                 return focus
+            if target == "antigravity" and (send or focus_only) and window:
+                # The dictation panel may return focus to the enclosing web area.
+                # Never redirect Enter from another editor, dialog or terminal.
+                if role(focus) not in ("AXWebArea", "AXGroup", "AXWindow") or list(items(attr(window, b"AXSheets"))):
+                    return None
+                return _window_composer(window, role,
+                                        lambda node: items(attr(node, b"AXChildren")), is_composer)
             if target != "chatgpt" or not window:
                 return None
             if role(focus) in ("AXTextField", "AXSearchField", "AXTextArea", "AXComboBox",
@@ -182,8 +243,30 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False)
             gemini_path = [string(v) for v in (b"AXScrollArea", b"AXScrollArea", b"AXGroup", b"AXSplitGroup")]
             standard_window = string(b"AXStandardWindow")
         card = string(b"surface-composer-card")
+        def post_return(validate):
+            ax.CGEventCreateKeyboardEvent.argtypes = [ptr, c.c_uint16, c.c_bool]
+            ax.CGEventCreateKeyboardEvent.restype = ptr
+            ax.CGEventSetFlags.argtypes = [ptr, c.c_uint64]
+            ax.CGEventPostToPid.argtypes = [c.c_int, ptr]
+            keys = [own(ax.CGEventCreateKeyboardEvent(None, 36, down)) for down in (True, False)]
+            if not all(keys) or not validate():
+                return missing
+            for event in keys:
+                ax.CGEventSetFlags(event, 0)
+            if pid != expected_window[0] or antigravity_window() != expected_window:
+                return "请回到原录音窗口"
+            ax.CGEventPostToPid(pid, keys[0])
+            time.sleep(0.05)
+            ax.CGEventPostToPid(pid, keys[1])
+            return "已按回车"
+
         editor = find_editor(focus)
         if not editor:
+            if send and _manual_return_allowed(role(focus), bool(list(items(attr(window, b"AXSheets"))))):
+                def unchanged():
+                    current = attr(app, b"AXFocusedUIElement")
+                    return (same(current, focus) or not current and not focus) and not list(items(attr(window, b"AXSheets")))
+                return post_return(unchanged)
             return missing
 
         def same_window():
@@ -195,7 +278,7 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False)
         def still_target():
             return same_window() and same(attr(app, b"AXFocusedUIElement"), editor)
 
-        if target == "chatgpt" and not same(focus, editor):
+        if target in ("chatgpt", "antigravity") and not same(focus, editor):
             current = attr(app, b"AXFocusedUIElement")
             if not same_window() or (current or focus) and not same(current, focus):
                 return missing
@@ -227,19 +310,7 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False)
         if not size:
             return "草稿已为空"
         if send:
-            if clear or target != "antigravity" or not same(editor, focus):
-                return missing
-            ax.CGEventCreateKeyboardEvent.argtypes = [ptr, c.c_uint16, c.c_bool]
-            ax.CGEventCreateKeyboardEvent.restype = ptr
-            ax.CGEventSetFlags.argtypes = [ptr, c.c_uint64]
-            ax.CGEventPostToPid.argtypes = [c.c_int, ptr]
-            keys = [own(ax.CGEventCreateKeyboardEvent(None, 36, down)) for down in (True, False)]
-            if not all(keys) or not still_target() or count() != size:
-                return missing
-            for event in keys:
-                ax.CGEventSetFlags(event, 0)
-                ax.CGEventPostToPid(pid, event)
-            return "已按回车"
+            return post_return(lambda: still_target() and count() == size)
         if not clear:
             return "草稿框已识别"
         failed = "草稿未清空，请重试"

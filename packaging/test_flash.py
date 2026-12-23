@@ -55,6 +55,7 @@ esac
         assert (pen/'Main.qml').read_text()=='previous'
     invoke('install')
     assert (pen/'Main.qml').read_bytes()==(kit/'payload/Main.qml').read_bytes()
+    assert (pen/'PixelKey.qml').read_bytes()==(kit/'payload/PixelKey.qml').read_bytes()
     assert (pen/'.wand-pair').read_bytes()==(home/'Library/Application Support/VibeWand/.wand-pair').read_bytes()
     assert (pen/'.wand-host').is_file() and b'.' not in (pen/'.wand-host').read_bytes()
     assert (pen/'config.json').read_text()=='user-settings'

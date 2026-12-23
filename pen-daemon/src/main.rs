@@ -500,7 +500,8 @@ struct DaemonState {
     recorder: Option<PttRecorder>,
     ptt_source: Option<PttSource>,
     mic_streaming: bool,
-    send_ready: bool,
+    draft_phase: DraftPhase,
+    send_id: String,
     rms_level: f32,
     rec_ms: u64,
     tts_speaking: bool,
@@ -511,6 +512,7 @@ struct DaemonState {
     power_down_at: Option<Instant>,
     power_woke_screen: bool,
     mouse_enabled: bool,
+    app_locked: bool,
     dictation_app: String,
     power_long_fired: bool,
     power_hold_stage: u8,
@@ -569,7 +571,8 @@ impl DaemonState {
             recorder: None,
             ptt_source: None,
             mic_streaming: false,
-            send_ready: false,
+            draft_phase: DraftPhase::Idle,
+            send_id: String::new(),
             rms_level: 0.0,
             rec_ms: 0,
             tts_speaking: false,
@@ -578,6 +581,7 @@ impl DaemonState {
             power_down_at: None,
             power_woke_screen: false,
             mouse_enabled: false,
+            app_locked: false,
             dictation_app: valid_app(fs::read_to_string(DICTATION_APP).unwrap_or_default().trim())
                 .unwrap_or("chatgpt").to_owned(),
             power_long_fired: false,
@@ -665,7 +669,9 @@ impl DaemonState {
             .str("mode", self.mode.as_str())
             .bool("mouse_enabled", self.mouse_enabled)
             .str("dictation_app", &self.dictation_app)
-            .bool("send_ready", self.send_ready)
+            .bool("send_ready", self.draft_phase.accepts_press())
+            .bool("send_pending", matches!(self.draft_phase, DraftPhase::Queued | DraftPhase::Sending))
+            .bool("app_locked", self.app_locked)
             .bool("mouse_active", self.mouse_active)
             .bool("tts_speaking", self.tts_speaking)
             .str(
@@ -742,6 +748,14 @@ fn read_battery_info() -> (u8, bool) {
         .unwrap_or(false);
 
     (cap.unwrap_or(100), status_charging || usb_online || ac_online)
+}
+
+// Single taps select only when unlocked. A double tap transfers the lock
+// or releases it when the already locked tile is tapped again.
+fn next_lock(locked: bool, same: bool, double: bool) -> Option<bool> {
+    if double { Some(!(locked && same)) }
+    else if locked { None }
+    else { Some(false) }
 }
 
 fn valid_app(name: &str) -> Option<&str> {
@@ -937,7 +951,8 @@ fn run_event_loop(
                     peer,
                 } => {
                     if st.mic_streaming && st.active_session_id != session_id { cancel_ptt(&mut st); }
-                    st.send_ready = false;
+                    st.send_id.clear();
+                    st.draft_phase = DraftPhase::Idle;
                     st.connected = true;
                     st.active_session_id = session_id;
                     st.transport_kind = transport.clone();
@@ -967,7 +982,8 @@ fn run_event_loop(
                 TransportEvent::Disconnected { session_id } => {
                     if st.active_session_id == session_id {
                         if st.mic_streaming { cancel_ptt(&mut st); }
-                        st.send_ready = false;
+                        st.send_id.clear();
+                        st.draft_phase = DraftPhase::Idle;
                         st.connected = false;
                         st.transport_kind = "offline".to_string();
                         st.host_peer.clear();
@@ -1246,6 +1262,16 @@ fn handle_host_json(
     };
 
     match msg_type {
+        "antigravity_send_state" => {
+            if st.send_id.is_empty() || val.get_str("send_id") != Some(st.send_id.as_str())
+                || st.dictation_app != "antigravity" || st.mic_streaming { return false; }
+            let ready = val.get_bool("ready").unwrap_or(false);
+            let dispatch = st.draft_phase.confirm(ready);
+            if !ready { st.send_id.clear(); }
+            if dispatch && st.approval.is_none() { send_draft(st, bridge); }
+            if let Some(note) = val.get_str("note") { st.focus_text = note.to_string(); }
+            true
+        }
         "set_pen_label" => {
             let (Some(text), Some(id)) = (val.get_str("label"), val.get_str("request_id")) else {
                 return false;
@@ -1470,6 +1496,33 @@ fn handle_host_json(
     }
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum DraftPhase { Idle, Stopping, Queued, Ready, Sending }
+
+impl DraftPhase {
+    fn accepts_press(self) -> bool {
+        matches!(self, Self::Stopping | Self::Ready)
+    }
+
+    // Remember at most one physical press while the Mac drains audio.
+    fn press(&mut self) -> bool {
+        if *self == Self::Stopping { *self = Self::Queued; }
+        *self == Self::Ready
+    }
+
+    fn confirm(&mut self, ready: bool) -> bool {
+        let dispatch = ready && *self == Self::Queued;
+        *self = if ready { Self::Ready } else { Self::Idle };
+        dispatch
+    }
+}
+
+fn send_draft(st: &mut DaemonState, bridge: &HostBridge) {
+    let mut msg = JsonBuilder::new();
+    msg.str("type","send_antigravity_draft").str("send_id",&st.send_id);
+    if bridge.send_json_line(&msg.finish()) { st.draft_phase = DraftPhase::Sending; }
+}
+
 #[derive(Debug, PartialEq)]
 enum MicEdge { Start, Stop, Send, Ignore }
 
@@ -1537,7 +1590,8 @@ fn handle_key_event(
             .map(|t| t.elapsed() < Duration::from_millis(800)).unwrap_or(false);
         st.power_hold_stage = 0;
         if short && !st.power_long_fired && !st.power_woke_screen {
-            st.send_ready = false;
+            st.send_id.clear();
+            st.draft_phase = DraftPhase::Idle;
             if st.mic_streaming {
                 stop_mic(st, bridge);
             } else if st.recorder.is_some() {
@@ -1560,19 +1614,22 @@ fn handle_key_event(
     // Split recording controls consume both edges, including the release after Stop.
     if matches!(st.dictation_app.as_str(), "skydive" | "antigravity")
         && matches!(kev.code, KEY_VOLUMEUP | KEY_VOLUMEDOWN) {
-        return match mic_edge(&st.dictation_app, kev.code, kev.pressed, st.mic_streaming, st.send_ready) {
+        return match mic_edge(&st.dictation_app, kev.code, kev.pressed, st.mic_streaming, st.draft_phase.accepts_press()) {
             MicEdge::Start if st.approval.is_none() && !st.voldown_held => {
-                st.send_ready = false;
+                st.send_id.clear();
+                st.draft_phase = DraftPhase::Idle;
                 start_mic(st, PttSource::Key(kev.code), app_tx, bridge, recording_active)
             }
             MicEdge::Stop => {
-                let stopped = stop_mic(st, bridge);
-                st.send_ready = stopped && st.dictation_app == "antigravity";
-                stopped
+                if st.dictation_app == "antigravity" {
+                    static NEXT_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    st.draft_phase = DraftPhase::Stopping;
+                    st.send_id = NEXT_SEND.fetch_add(1, Ordering::Relaxed).to_string();
+                }
+                stop_mic(st, bridge)
             }
             MicEdge::Send if st.approval.is_none() && !st.volup_held => {
-                st.send_ready = false;
-                bridge.send_json_line(r#"{"type":"send_antigravity_draft"}"#);
+                if st.draft_phase.press() { send_draft(st, bridge); }
                 true
             }
             _ => false,
@@ -1731,19 +1788,28 @@ fn handle_ui_command(
         "dictation_app" => {
             if st.recorder.is_some() { return false; }
             let Some(name) = val.get_str("app").and_then(valid_app) else { return false; };
-            if fs::write(DICTATION_APP, name).is_err() { return false; }
-            st.send_ready = false;
-            st.dictation_app = name.to_owned();
+            let same = st.dictation_app == name;
+            let double = val.get_bool("double_tap").unwrap_or(false);
+            let Some(locked) = next_lock(st.app_locked, same, double) else { return false; };
+            if !same {
+                if fs::write(DICTATION_APP, name).is_err() { return false; }
+                st.send_id.clear();
+                st.draft_phase = DraftPhase::Idle;
+                st.dictation_app = name.to_owned();
+            }
+            st.app_locked = locked;
             true
         }
         "select_mouse" => {
+            if st.app_locked { return false; }
             let Some(enabled) = val.get_bool("enabled") else { return false; };
             if st.recorder.is_some() || st.volup_held || st.voldown_held || st.mouse_active {
                 return false;
             }
             match set_mouse_enabled(MOUSE_FLAG, enabled) {
                 Ok(()) => {
-                    st.send_ready = false;
+                    st.send_id.clear();
+                    st.draft_phase = DraftPhase::Idle;
                     st.mouse_enabled = enabled;
                     eprintln!("[input] mouse_enabled={}", enabled);
                     true
@@ -2089,7 +2155,11 @@ fn stop_mic(st: &mut DaemonState, bridge: &HostBridge) -> bool {
     st.rec_ms = 0;
     let mut msg = JsonBuilder::new();
     msg.str("type", "mic_end");
-    bridge.send_json_line(&msg.finish());
+    if !st.send_id.is_empty() { msg.str("send_id", &st.send_id); }
+    if !bridge.send_json_line(&msg.finish()) {
+        st.send_id.clear();
+        st.draft_phase = DraftPhase::Idle;
+    }
     st.focus_text = "无线话筒已结束".to_string();
     true
 }
@@ -2304,6 +2374,32 @@ mod tests {
     }
 
     #[test]
+    fn quick_second_minus_queues_once() {
+        let mut phase = DraftPhase::Stopping;
+        assert!(phase.accepts_press());
+        assert!(!phase.press());
+        assert!(!phase.accepts_press());
+        assert!(!phase.press());
+        assert!(phase.confirm(true));
+        phase = DraftPhase::Sending;
+        assert!(!phase.accepts_press());
+        assert!(!phase.confirm(false));
+        assert_eq!(phase, DraftPhase::Idle);
+    }
+
+    #[test]
+    fn stop_alone_never_sends_and_failed_stop_discards_press() {
+        let mut phase = DraftPhase::Stopping;
+        assert!(!phase.confirm(true));
+        assert!(phase.press());
+        phase = DraftPhase::Stopping;
+        assert!(!phase.press());
+        assert!(!phase.confirm(false));
+        assert!(!phase.accepts_press());
+        assert!(!phase.press());
+    }
+
+    #[test]
     fn split_recording_buttons() {
         use MicEdge::*;
         for app in ["skydive", "antigravity"] {
@@ -2320,6 +2416,15 @@ mod tests {
             assert_eq!(mic_edge(app,KEY_VOLUMEUP,true,false,false), Start);
             assert_eq!(mic_edge(app,KEY_VOLUMEUP,false,true,false), Stop);
         }
+    }
+
+    #[test]
+    fn app_lock_transitions() {
+        assert_eq!(next_lock(false,false,false), Some(false));
+        assert_eq!(next_lock(false,true,true), Some(true));
+        assert_eq!(next_lock(true,false,false), None);
+        assert_eq!(next_lock(true,false,true), Some(true));
+        assert_eq!(next_lock(true,true,true), Some(false));
     }
 
     #[test]

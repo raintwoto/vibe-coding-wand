@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.6</strong></a>　·　
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.7/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.7</strong></a>　·　
   <a href="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"><strong>下载 BlackHole 2ch</strong></a>　·　
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.6">版本说明</a>
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.7">版本说明</a>
 </p>
 
 <p align="center">
@@ -18,21 +18,23 @@
   <img src="docs/images/vibewand/mouse.png" width="25%" alt="笔鼠模式，像素小老鼠下方显示压下笔尖移动和左右键提示">
 </p>
 
-<p align="center"><sub>四宫格首页　·　Mac 控制面板　·　笔鼠模式<br>笔端界面由 1.3.5 源码渲染，标签、设备编号和电量为示例。</sub></p>
+<p align="center"><sub>四宫格首页　·　Mac 控制面板　·　笔鼠模式<br>上图为 1.3.5 界面示意，标签、设备编号和电量为示例。</sub></p>
 
 ## 下载安装
 
 **只需先下载 Mac 安装包。** 打开应用后，点击「安装 BlackHole ↓」即可直接下载官方 2ch 驱动。应用也内置了 USB 刷笔工具。
 
-**从 1.3.5 升级只需更新 Mac 应用。** 笔端程序保持不变，无需重新绑定。使用 1.3.4 或更早版本的笔，请用 USB 连接后点击「检查 USB」→「绑定或更新」。
+**从 1.3.6 及更早的公开版升级**　先安装新版 Mac 应用，再用 USB 连接词典笔，点击「检查 USB」→「绑定或更新」即可获得应用锁定、大字设置和新版密码键盘。
+
+**后续更新**　从 1.3.7 起，点击主窗口或菜单栏的「检查更新」，有更高的 GitHub 正式版时，应用会自动下载、核对 SHA-256、备份旧版并重启。请先结束听写和 USB 操作。此按钮只升级 Mac 应用。
 
 | 下载 | 用途 |
 | --- | --- |
-| [**VibeWand 1.3.6** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
+| [**VibeWand 1.3.7** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.7/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
 | [**BlackHole 2ch 0.7.1** · 官方 PKG 直链](https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg) | 把笔的声音送入 Mac 听写应用。已安装 2ch 版可跳过 |
-| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
+| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.7/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
 
-[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.6/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
+[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.7/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
 
 > [!IMPORTANT]
 > VibeWand 采用本地签名，未经 Apple 公证。macOS 可能拦截首次打开，请先核对下载来源和校验值。刷写仅适用于已开启 ADB 的搜狗 S10（TR205），期间请保持供电。
@@ -74,13 +76,26 @@
 | Antigravity | 点按开始 | 停止，独立版再按一次发送 | ⌃M / ⌃M |
 | Skydive | 点按开始 | 停止，不发送回车 | ⌘D / ⇧⌘. |
 
+**双击锁定**　双击首页中的应用锁定，双击另一应用转移锁定，双击当前应用解锁。锁定时单击不能切换，上滑不能进入设置。
+
+**Antigravity 快速发送**　音量−可以连按两次，第一次停止，第二次发送。只按一次会保留草稿。请把光标留在原录音窗口的聊天框内。
+
 **Gemini 防误触**　从 1.3.6 起，按住音量＋并收到约 180 毫秒音频后才触发听写。连续两次 ⌘D 至少间隔 1.2 秒，等待期间收到的音频会暂存。
 
 Antigravity 优先打开独立版，无法启动时尝试使用 Gemini 窗口。其他支持选择麦克风的应用可选用 BlackHole 2ch 接收声音，自动切换窗口和听写快捷键限于上表的应用。
 
 - **清空草稿**　亮屏短按电源键可清空当前 ChatGPT、Gemini 或独立版 Antigravity 的聊天草稿。ChatGPT 会尝试自动聚焦输入框。使用后两款应用时请让光标留在聊天输入框内。
 - **笔鼠**　切换到「笔鼠」，压下笔尖移动光标。音量＋是左键，音量−是右键。
-- **标签与省电**　在 Mac 上输入 1–8 个汉字、字母或数字，点「保存到笔」。标签在亮屏时常显。闲置 30 秒关闭背光，按任意实体键唤醒。电池供电时闲置 5 分钟进入深睡，按电源键或压下笔尖唤醒。
+- **标签与省电**　在 Mac 上输入 1–8 个汉字、字母或数字，点「保存到笔」。标签显示在首页，进入设置时隐藏。闲置 30 秒关闭背光，按任意实体键唤醒。电池供电时闲置 5 分钟进入深睡，按电源键或压下笔尖唤醒。
+
+### 连接 Wi-Fi
+
+上滑进入设置，点 Wi-Fi 选择网络。点 Q–Z 切换到后半页字母，点 123 输入数字，点 #+= 输入符号。密码会隐藏，右上角显示已输入的字符数。
+
+<p align="center">
+  <img src="docs/images/vibewand/letters.png" width="170" alt="Wi-Fi 密码字母键盘">　　
+  <img src="docs/images/vibewand/digits.png" width="170" alt="Wi-Fi 数字键盘">
+</p>
 
 ## 同一 Wi-Fi 下使用多套设备
 

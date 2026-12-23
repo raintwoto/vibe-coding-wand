@@ -29,7 +29,7 @@ copy(Path('tools/platform-tools/NOTICE.txt'),pen/'NOTICE.txt')
 copy(Path('LICENSE'),pen/'LICENSE')
 for proj,name in [('pen-daemon','vibewandd'),('pen-mouse','penmoused')]:
     copy(Path(proj)/'target/aarch64-unknown-linux-musl/release'/name,payload/name)
-for name in ['Main.qml','assets/pixel-cat.png','assets/pixel-mouse.png','assets/home-grid.png']:
+for name in ['Main.qml','PixelKey.qml','assets/pixel-cat.png','assets/pixel-mouse.png','assets/home-grid.png']:
     copy(Path('pen-ui')/name,payload/name)
 for name in ['dicpen','bt_sp_init.sh','wifi_setup.sh','vibewand_ctl.sh','config.json']:
     copy(Path('pen-scripts')/name,payload/name)
@@ -47,6 +47,7 @@ for name in ['generate_certs.py','sogou_revival_server.py']:
     src=Path('sogou-revival')/name
     copy(src,res/src)
 copy(Path('packaging/mac/start.py'),res/'start.py')
+copy(Path('packaging/mac/update.py'),res/'update.py')
 copy(Path('LICENSE'),res/'LICENSE')
 copy(payload/'assets/pixel-cat.png',res/'cat.png')
 with tempfile.TemporaryDirectory() as td:
@@ -55,7 +56,7 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run([res/'runtime/bin/WandBridge','-B','-s',res/'start.py','--self-test'],env=env,check=True)
 if '--prepare' in sys.argv: sys.exit()
 meta=dict(CFBundleIdentifier='local.vibewand.desktop', CFBundleName='VibeWand',CFBundleDisplayName='VibeWand',
-    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.6',CFBundleVersion='20',
+    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.7',CFBundleVersion='28',
     LSMinimumSystemVersion='14.0',CFBundleIconFile='Wand', NSHighResolutionCapable=True,
     NSMicrophoneUsageDescription='连接词典笔无线麦克风并转发听写音频。', NSLocalNetworkUsageDescription='发现并连接同一 Wi-Fi 上的 TR205 词典笔。',
     NSAppleEventsUsageDescription='响应笔的按键以控制前台听写应用。')

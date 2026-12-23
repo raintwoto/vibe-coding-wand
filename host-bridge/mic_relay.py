@@ -31,8 +31,8 @@ import numpy as np
 
 MAGIC = b"VWM2"
 SRC_RATE = 16000
-GEMINI_AUDIO_BYTES = SRC_RATE * 2 * 180 // 1000
-GEMINI_TOGGLE_GAP = 1.2
+MIN_TOGGLE_AUDIO_BYTES = SRC_RATE * 2 * 180 // 1000
+TOGGLE_GAP = 1.2
 
 DEFAULT_MIC_TARGETS: Dict[str, Dict[str, Any]] = {
     "com.anthropic.claudefordesktop": {"name": "Claude", "hotkey": "", "mode": "toggle"},
@@ -296,8 +296,8 @@ class MicRelay:
         self._session = threading.RLock()
         self._audio_ready = threading.Event()
         self._received_bytes = 0
-        self._gemini_toggle = False
-        self._gemini_next = 0.0
+        self._toggle_app = ""
+        self._toggle_next = {}
         self._peer = ""
         self._triggered = False
         self._timer = None
@@ -403,7 +403,7 @@ class MicRelay:
                 self._packets += 1
                 # Count real, authenticated PCM only, not inserted gap padding.
                 self._received_bytes += len(pcm)
-                if self._received_bytes >= GEMINI_AUDIO_BYTES and not self._audio_ready.is_set():
+                if self._received_bytes >= MIN_TOGGLE_AUDIO_BYTES and not self._audio_ready.is_set():
                     self._audio_ready.set()
 
     def _callback(self, outdata, frames, _time_info, _status) -> None:
@@ -448,16 +448,16 @@ class MicRelay:
         )
         self._stream.start()
 
-    def _wait_for_gemini(self):
-        if self._gemini_toggle:
-            remaining = self._gemini_next - time.monotonic()
+    def _wait_for_toggle(self):
+        if self._toggle_app:
+            remaining = self._toggle_next.get(self._toggle_app, 0.0) - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
 
     def _tap(self, key):
         self._hk.tap(key)
-        if self._gemini_toggle:
-            self._gemini_next = time.monotonic() + GEMINI_TOGGLE_GAP
+        if self._toggle_app:
+            self._toggle_next[self._toggle_app] = time.monotonic() + TOGGLE_GAP
 
     def begin(self, peer: str = "127.0.0.1", app: str = "", audio_key: bytes = b"") -> Dict[str, Any]:
         with self._session:
@@ -479,12 +479,12 @@ class MicRelay:
                 self._audio_key = audio_key
                 self._active = True
             try:
-                self._gemini_toggle = app == "gemini"
+                self._toggle_app = app if app in ("gemini", "antigravity") else ""
                 # The UDP thread is already capturing. An empty or accidental tap
-                # must never toggle Gemini or change the system input device.
-                if self._gemini_toggle and audio_key and not self._audio_ready.wait(0.65):
+                # must never toggle dictation or change the system input device.
+                if self._toggle_app and audio_key and not self._audio_ready.wait(0.65):
                     self.last_error = "请按住说话" if self._packets else "未收到词典笔音频"
-                    self.log(f"[mic] Gemini skipped packets={self._packets}")
+                    self.log(f"[mic] {app} skipped packets={self._packets}")
                     self._close()
                     return {"ok": False, "triggered": False, "error": self.last_error}
                 self._target_id = activate_dictation_app(app) if app else front_bundle_id()
@@ -496,6 +496,12 @@ class MicRelay:
                             self.log("[mic] ChatGPT composer not focused")
                     except Exception as exc:
                         self.log(f"[mic] ChatGPT focus failed: {exc}")
+                if app == "antigravity" and self._target_id == PROFILES["antigravity"] and self._hk.trusted():
+                    from draft_control import draft_status
+                    try:
+                        draft_status(target="antigravity", focus_only=True)
+                    except Exception as exc:
+                        self.log(f"[mic] Antigravity focus failed: {exc}")
                 targets = self.targets()
                 profile = PROFILES.get(app, self._target_id)
                 self._target = targets.get(profile, {})
@@ -515,7 +521,7 @@ class MicRelay:
                             break
                     else:
                         raise RuntimeError("BlackHole 切换超时")
-                self._wait_for_gemini()
+                self._wait_for_toggle()
                 if not key:
                     self.last_error = "仅转发声音，前台应用未配置快捷键"
                 elif not self._hk.trusted():
@@ -561,7 +567,7 @@ class MicRelay:
                 time.sleep(float(self.config.get("mic_tail_ms", 300)) / 1000)
                 target = self._target or {}
                 if self._triggered and self._hk:
-                    self._wait_for_gemini()
+                    self._wait_for_toggle()
                     if target.get("mode") == "hold":
                         self._hk.up(target["hotkey"])
                     elif peer and self._target_id in ("com.openai.sky.dive", PROFILES["antigravity"]):
@@ -569,7 +575,7 @@ class MicRelay:
                         activate_dictation_app("skydive" if self._target_id == "com.openai.sky.dive" else "antigravity")
                         if front_bundle_id() != self._target_id:
                             raise RuntimeError("请手动停止听写")
-                        self._hk.tap(target["stop_hotkey"])
+                        self._tap(target["stop_hotkey"])
                     elif front_bundle_id() == self._target_id:
                         self._tap(target.get("stop_hotkey") or target["hotkey"])
                     else:

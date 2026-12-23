@@ -44,8 +44,62 @@ private func runPen(_ action: String) -> (Bool,String) {
     @Published var driverError = false
     @Published var showingADB = false
 
+    @Published var updating = false
+    @Published var updateMessage = ""
+    @Published var updateFailed = false
+    let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? ""
+    var canUpdate: Bool { !updating && !live && !busy && !saving && !downloading && !asking }
+
+    func updateApp() {
+        guard canUpdate else { return }
+        updating = true
+        updateFailed = false
+        updateMessage = "正在检查 GitHub 正式版…"
+        Task {
+            defer { updating = false }
+            let task = Process(), output = Pipe(), control = Pipe()
+            task.executableURL = resources.appendingPathComponent("runtime/bin/WandBridge")
+            task.arguments = ["-B","-s","-u",resources.appendingPathComponent("update.py").path]
+            task.environment = ["HOME":NSHomeDirectory(), "PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
+                                "PYTHONHOME":resources.appendingPathComponent("runtime").path]
+            task.standardOutput = output
+            task.standardInput = control
+            do {
+                try FileManager.default.createDirectory(at:support, withIntermediateDirectories:true)
+                let logfile = support.appendingPathComponent("update.log")
+                FileManager.default.createFile(atPath:logfile.path,contents:nil,attributes:[.posixPermissions:0o600])
+                let log = try FileHandle(forWritingTo:logfile)
+                task.standardError = log
+                task.currentDirectoryURL = support
+                try task.run()
+                defer { try? control.fileHandleForWriting.close() }
+                for try await line in output.fileHandleForReading.bytes.lines {
+                    if line != "READY" { updateMessage = line; continue }
+                    let mic = await query("mic")
+                    guard !busy, !saving, !live, !downloading, !asking,
+                          mic?["active"] as? Bool == false || (!service && mic == nil) else {
+                        updateMessage = "请结束听写或设备操作后再更新。"
+                        updateFailed = true
+                        return
+                    }
+                    updateMessage = "正在安装并重启…"
+                    try control.fileHandleForWriting.write(contentsOf:Data("install\n".utf8))
+                    updating = false
+                    NSApp.terminate(nil)
+                    return
+                }
+                task.waitUntilExit()
+                updateFailed = task.terminationStatus != 0
+                if updateFailed && updateMessage.hasPrefix("正在") { updateMessage = "更新失败，请查看 update.log" }
+            } catch {
+                updateFailed = true
+                updateMessage = "无法更新 · " + error.localizedDescription
+            }
+        }
+    }
+
     func downloadDriver() {
-        guard !downloading, !busy else { return }
+        guard !downloading, !busy, !updating else { return }
         downloading = true
         driverError = false
         driverMessage = "正在下载并校验 BlackHole 2ch…"
@@ -83,7 +137,7 @@ private func runPen(_ action: String) -> (Bool,String) {
         })
     }
     func saveLabel() {
-        guard !saving, !labelSession.isEmpty, labelValid, labelDraft != savedLabel else { return }
+        guard !updating, !saving, !labelSession.isEmpty, labelValid, labelDraft != savedLabel else { return }
         let session = labelSession, text = labelDraft
         saving = true
         labelFeedback = ""
@@ -112,6 +166,12 @@ private func runPen(_ action: String) -> (Bool,String) {
     private var started = false
     private var loop: Task<Void,Never>?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let errorFile = support.appendingPathComponent("update-error")
+        if let note = try? String(contentsOf:errorFile, encoding:.utf8) {
+            updateFailed = true
+            updateMessage = note
+            try? FileManager.default.removeItem(at:errorFile)
+        }
         NSApp.activate(ignoringOtherApps:true)
         loop = Task {
             while !Task.isCancelled {
@@ -125,7 +185,7 @@ private func runPen(_ action: String) -> (Bool,String) {
         }
     }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
-        if busy || (live && bridge?.isRunning == true) { NSSound.beep(); return .terminateCancel }
+        if updating || busy || (live && bridge?.isRunning == true) { NSSound.beep(); return .terminateCancel }
         return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) {
@@ -183,7 +243,7 @@ private func runPen(_ action: String) -> (Bool,String) {
         } catch { self.error = error.localizedDescription }
     }
     func pen(_ action:String) {
-        guard !busy, !live else { return }
+        guard !updating, !busy, !live else { return }
         busy = true
         failed = false
         message = action == "check" ? "正在检查 USB…" : "正在检查、写入并等待重启，请勿断开 USB。"
@@ -210,7 +270,21 @@ struct Panel: View {
             HStack {
                 Text("VibeWand").font(.system(size:23,weight:.bold,design:.rounded))
                 Spacer()
+                Text("v" + model.version).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Button { model.updateApp() } label: {
+                    HStack(spacing:4) {
+                        if model.updating { ProgressView().controlSize(.small) }
+                        else { Image(systemName:"arrow.triangle.2.circlepath") }
+                        Text(model.updating ? "更新中" : "检查更新")
+                    }
+                }.disabled(!model.canUpdate)
+                    .help("从 GitHub 自动下载并安装最新正式版，完成后重启 VibeWand")
                 tag(model.service ? "服务在线" : "等待服务",model.service)
+            }
+            if !model.updateMessage.isEmpty {
+                Text(model.updateMessage).font(.caption)
+                    .foregroundStyle(model.updateFailed ? peach : mint)
+                    .fixedSize(horizontal:false,vertical:true)
             }
             HStack(spacing:20) {
                 Image(nsImage:cat).resizable().interpolation(.none).scaledToFit().frame(width:96,height:96)
@@ -234,7 +308,7 @@ struct Panel: View {
                 }.buttonStyle(.plain)
                 Button { model.downloadDriver() } label: {
                     tag(model.downloading ? "下载中…" : model.driver ? "BlackHole 2ch" : "安装 BlackHole ↓",model.driver)
-                }.buttonStyle(.plain).disabled(model.downloading || model.busy || model.live)
+                }.buttonStyle(.plain).disabled(model.downloading || model.busy || model.live || model.updating)
                     .help(model.driver ? "已安装。点击重新下载安装包" : "直接下载安装包并打开 macOS 安装器")
                 Spacer()
                 if model.service {
@@ -255,11 +329,11 @@ struct Panel: View {
                 }
                 HStack {
                     TextField("例如  办公室  或  Studio01", text:$model.labelDraft)
-                        .disabled(model.labelSession.isEmpty || model.saving)
+                        .disabled(model.updating || model.labelSession.isEmpty || model.saving)
                         .onSubmit { model.saveLabel() }
                         .onChange(of:model.labelDraft) { _,_ in model.labelFeedback = "" }
                     Button(model.saving ? "保存中…" : "保存到笔") { model.saveLabel() }
-                        .disabled(model.labelSession.isEmpty || model.saving || !model.labelValid || model.labelDraft == model.savedLabel)
+                        .disabled(model.updating || model.labelSession.isEmpty || model.saving || !model.labelValid || model.labelDraft == model.savedLabel)
                 }.controlSize(.large)
                 Text(!model.online ? "连接词典笔后即可编辑" : model.labelSession.isEmpty ? "请只连接一支笔，并通过 USB 更新到新版" : !model.labelValid ? "限 1–8 个汉字、字母或数字" : model.labelFeedback.isEmpty ? "亮屏时常显，留空保存可恢复默认标题" : model.labelFeedback)
                     .font(.caption).foregroundStyle(model.labelValid ? Color.secondary : peach)
@@ -285,14 +359,14 @@ struct Panel: View {
                                 .font(.caption).foregroundStyle(peach)
                         }.padding(20).frame(width:340).fixedSize(horizontal:false,vertical:true)
                     }
-                Button("检查 USB"){model.pen("check")}.disabled(model.busy || model.live)
+                Button("检查 USB"){model.pen("check")}.disabled(model.busy || model.live || model.updating)
             }
             HStack {
                 Button("绑定或更新"){ model.confirmation = "install"; model.asking = true }.buttonStyle(.borderedProminent).tint(Color(red:0.24,green:0.43,blue:0.83))
                 Button("恢复上一版"){model.confirmation = "restore"; model.asking = true}
                 Spacer()
                 Button("查看日志"){NSWorkspace.shared.open(support)}.buttonStyle(.link)
-            }.controlSize(.large).disabled(model.busy || model.live)
+            }.controlSize(.large).disabled(model.busy || model.live || model.updating)
             Text(model.message).foregroundStyle(model.failed ? peach : Color.secondary).font(.system(size:12)).frame(maxWidth:.infinity,minHeight:34,alignment:.topLeading).textSelection(.enabled)
         }.padding(24).frame(width:478).background(Color(red:0.075,green:0.082,blue:0.116))
         .preferredColorScheme(.dark)
@@ -319,7 +393,8 @@ struct Panel: View {
                 NSApp.activate(ignoringOtherApps:true)
             }
             Divider()
-            Button("退出 VibeWand") { NSApp.terminate(nil) }.disabled(model.busy || model.live)
+            Button("检查更新"){ model.updateApp(); openWindow(id:"main"); NSApp.activate(ignoringOtherApps:true) }.disabled(!model.canUpdate)
+            Button("退出 VibeWand") { NSApp.terminate(nil) }.disabled(model.busy || model.live || model.updating)
         }
     }
 }

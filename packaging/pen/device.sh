@@ -6,7 +6,7 @@ base=/userdata
 dest=$base/vibewand
 backup=$base/vibewand-rollback
 stage=$base/.wand-stage
-files="vibewandd penmoused Main.qml assets/pixel-cat.png assets/pixel-mouse.png assets/home-grid.png bt_sp_init.sh wifi_setup.sh vibewand_ctl.sh .wand-pair .wand-host config.json key_bindings.json"
+files="vibewandd penmoused Main.qml PixelKey.qml assets/pixel-cat.png assets/pixel-mouse.png assets/home-grid.png bt_sp_init.sh wifi_setup.sh vibewand_ctl.sh .wand-pair .wand-host config.json key_bindings.json"
 mkdir -p "$dest/assets" "$dest/logs" "$base/system"
 save() {
     out=$1

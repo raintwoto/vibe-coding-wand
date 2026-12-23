@@ -1583,6 +1583,12 @@ class HostBridgeService:
             sess.label_request = ""
             sess.label_result = None
 
+    @staticmethod
+    async def _send_state(sess, note):
+        if sess.send_id:
+            await sess.send_fn(encode_ndjson({"type":"antigravity_send_state",
+                "send_id":sess.send_id, "ready":sess.antigravity_ready, "note":note}))
+
     async def handle_pen_message(self, sess: PenSession, msg: Dict[str, Any]) -> None:
         # Support optical mouse frames multiplexed over TCP (:8766) or Bluetooth RFCOMM!
         if msg.get("t") == "m" or msg.get("type") == "mouse":
@@ -1673,13 +1679,24 @@ class HostBridgeService:
                     or not sess.session_key or sess is not self.gateway.primary_session()
                     or sess.device != "TR205" or sess.antigravity_ready is not True):
                 return
+            if msg.get("send_id", "") != sess.send_id:
+                return
             sess.antigravity_ready = False
             from draft_control import draft_status
             try:
-                result = await asyncio.to_thread(draft_status, target="antigravity", send=True)
+                result = await asyncio.to_thread(draft_status, target="antigravity", send=True,
+                                                 expected_window=sess.recording_window)
+                # Retry only after another physical press, and only if no Enter
+                # was posted. Never replay a possibly delivered message.
+                if result in ("草稿已为空", "请点选草稿输入框", "请先切到 Antigravity", "请回到原录音窗口"):
+                    sess.antigravity_ready = True
+                    if result == "草稿已为空":
+                        result = "请再次按−发送转写"
             except Exception as exc:
                 self.log_event(f"[draft] send failed: {exc}")
                 result = "草稿未发送"
+            self.log_event(f"[draft] Antigravity {result}")
+            await HostBridgeService._send_state(sess, result)
             self.hud_state["focus"] = result
             await self.push_hud_state_to_wand(speak_text="")
             return
@@ -1713,18 +1730,30 @@ class HostBridgeService:
             if not sess.session_key or self.gateway.primary_session() is not sess:
                 return
             sess.antigravity_ready = False
+            sess.send_id = ""
             if msg_type == "mic_start":
                 rid = msg.get("recording_id")
                 if not isinstance(rid, str) or not re.fullmatch("[0-9]{1,20}", rid):
                     return
+                sess.recording_window = None
                 audio_key = pairing.tag(sess.session_key, b"mic" + rid.encode("ascii"))
                 self.hud_state["status"] = "listening"
                 self.hud_state["focus"] = "无线话筒收音中..."
                 res = await asyncio.to_thread(mic.begin, peer, str(msg.get("app", "")), audio_key)
+                if msg.get("app") == "antigravity" and res.get("triggered") and sys.platform == "darwin":
+                    from draft_control import antigravity_window
+                    try:
+                        sess.recording_window = await asyncio.to_thread(antigravity_window)
+                    except Exception as exc:
+                        self.log_event(f"[draft] Window lookup failed: {exc}")
             else:
                 res = await asyncio.to_thread(mic.end, peer)
                 sess.antigravity_ready = bool(res.get("ok") and res.get("packets")
                                                and mic.status()["target"] == "com.google.antigravity")
+                send_id = msg.get("send_id")
+                if isinstance(send_id, str) and re.fullmatch("[0-9]{1,20}", send_id):
+                    sess.send_id = send_id
+                    await HostBridgeService._send_state(sess, "待发送" if sess.antigravity_ready else "草稿未就绪")
                 self.hud_state["status"] = "idle"
                 self.hud_state["focus"] = "待命"
             if res.get("warning") or res.get("error"):

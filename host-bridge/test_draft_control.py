@@ -7,6 +7,43 @@ from server import HostBridgeService
 
 
 class DraftSize(unittest.TestCase):
+    def test_manual_return_requires_opt_in_and_opaque_focus(self):
+        with patch("draft_control.subprocess.check_output", return_value="0") as setting:
+            self.assertFalse(draft_control._manual_return_allowed("AXApplication", False))
+            setting.return_value = "1"
+            self.assertTrue(draft_control._manual_return_allowed("AXApplication", False))
+            self.assertFalse(draft_control._manual_return_allowed("AXApplication", True))
+            for role in ("AXTextArea", "AXButton", "AXTextField", "AXMenuItem"):
+                self.assertFalse(draft_control._manual_return_allowed(role, False))
+
+    def test_opaque_window_return_rechecks_before_keydown(self):
+        def path(pid, buf, size):
+            buf.value = b"/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            return len(buf.value)
+        lib = Mock()
+        lib.proc_pidpath.side_effect = path
+        lib.AXUIElementCopyAttributeValue.return_value = -25208
+        lib.CGEventCreateKeyboardEvent.side_effect = [1,2,3,4]
+        with patch.object(draft_control.c, "CDLL", return_value=lib), \
+             patch.object(draft_control, "_front_pid", return_value=123), \
+             patch.object(draft_control, "_manual_return_allowed", return_value=True), \
+             patch.object(draft_control, "antigravity_window") as window:
+            expected = (123,77)
+            window.side_effect = [expected,(123,78),expected,expected]
+            send = lambda: draft_control.draft_status(target="antigravity", send=True, expected_window=expected)
+            self.assertEqual(send(), "请回到原录音窗口")
+            lib.CGEventPostToPid.assert_not_called()
+            self.assertEqual(send(), "已按回车")
+            self.assertEqual([a.args for a in lib.CGEventPostToPid.call_args_list], [(123,3),(123,4)])
+            self.assertEqual([a.args for a in lib.CGEventCreateKeyboardEvent.call_args_list][-2:],
+                             [(None,36,True),(None,36,False)])
+
+    def test_reject_wrong_window_before_accessing_editor(self):
+        with patch.object(draft_control, "antigravity_window", return_value=(123,77)):
+            for expected in [None, (123,78), (321,77)]:
+                self.assertEqual(draft_control.draft_status(
+                    target="antigravity", send=True, expected_window=expected), "请回到原录音窗口")
+
     def test_chatgpt_finds_editor_from_window(self):
         roles = {"window":"AXWindow", "main":"AXWebArea", "chat":"AXTextArea",
                  "search":"AXTextField", "dialog":"AXSheet", "other":"AXTextArea"}
@@ -53,6 +90,9 @@ class DraftRequests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patch.stopall)
         patch("server.sys.platform", "darwin").start()
         self.pen.session_key = b"x"*32
+        self.pen.recording_window = (123, 77)
+        self.pen.send_id = ""
+        self.pen.send_fn = AsyncMock(return_value=True)
         self.status = patch.object(draft_control, "draft_status", return_value="草稿已清空").start()
 
     async def send(self):
@@ -82,7 +122,7 @@ class DraftRequests(unittest.IsolatedAsyncioTestCase):
         self.pen.antigravity_ready = True
         await self.send()
         await self.send()
-        self.status.assert_called_once_with(target="antigravity", send=True)
+        self.status.assert_called_once_with(target="antigravity", send=True, expected_window=(123, 77))
 
     async def test_stop_arms_only_antigravity_without_sending(self):
         self.pen.peer = "127.0.0.1:1234"
@@ -94,6 +134,23 @@ class DraftRequests(unittest.IsolatedAsyncioTestCase):
             await self.send()
             self.assertEqual(self.pen.antigravity_ready, bundle == "com.google.antigravity")
         self.status.assert_not_called()
+
+    async def test_retry_empty_draft_requires_new_press(self):
+        self.pen.send_id = "92"
+        self.pen.antigravity_ready = True
+        self.message = {"type":"send_antigravity_draft","send_id":"91"}
+        await self.send()
+        self.status.assert_not_called()
+        self.message["send_id"] = "92"
+        self.status.side_effect = ["草稿已为空","已按回车"]
+        await self.send()
+        self.assertTrue(self.pen.antigravity_ready)
+        self.assertEqual(self.status.call_count,1)
+        await self.send()
+        await self.send()
+        self.assertEqual(self.status.call_count,2)
+        self.assertFalse(self.pen.antigravity_ready)
+        self.assertEqual(self.pen.send_fn.await_count,2)
 
     async def test_must_be_paired_primary_pen(self):
         self.pen.session_key = b""

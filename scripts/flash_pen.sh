@@ -86,6 +86,7 @@ echo "[flash_pen] Pushing binaries, UI, scripts & assets ..."
 "$ADB_BIN" -s "$SERIAL" push "$DAEMON_BIN" /userdata/vibewand/vibewandd.new
 "$ADB_BIN" -s "$SERIAL" push "$MOUSE_BIN" /userdata/vibewand/penmoused.new
 "$ADB_BIN" -s "$SERIAL" push "$REPO_ROOT/pen-ui/Main.qml" /userdata/vibewand/Main.qml
+"$ADB_BIN" -s "$SERIAL" push "$REPO_ROOT/pen-ui/PixelKey.qml" /userdata/vibewand/PixelKey.qml
 "$ADB_BIN" -s "$SERIAL" push "$REPO_ROOT/pen-ui/PetAvatar.qml" /userdata/vibewand/PetAvatar.qml
 
 for asset in "$REPO_ROOT/pen-ui/assets/"*; do

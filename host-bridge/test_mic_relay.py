@@ -9,6 +9,7 @@ class WirelessMicTest(unittest.TestCase):
     def setUp(self):
         self.front = patch("mic_relay.front_bundle_id", return_value="com.openai.codex").start()
         self.addCleanup(patch.stopall)
+        patch("draft_control.draft_status", return_value="草稿框已聚焦").start()
         self.focus = patch("draft_control.focus_chatgpt", return_value=True).start()
         self.launch = patch("mic_relay.subprocess.run", return_value=Mock(returncode=1)).start()
         patch("mic_relay.time.sleep").start()
@@ -136,14 +137,24 @@ class WirelessMicTest(unittest.TestCase):
     def test_gemini_no_audio_or_short_press_never_toggles(self):
         self.front.return_value = "com.google.GeminiMacOS"
         for n in (0, 7, 8):
-            self._feed_gemini(n)
+            self._feed_audio(n)
             self.assertFalse(self.mic.begin(app="gemini", audio_key=b"unit")["triggered"])
             self.assertTrue(self.mic.end()["already"])
             self.assertEqual(self.device, 1)
         self.mic._hk.tap.assert_not_called()
         self.mic._open_stream.assert_not_called()
 
-    def _feed_gemini(self, n):
+    def test_antigravity_no_audio_or_short_press_never_toggles(self):
+        self.front.return_value = "com.google.antigravity"
+        for n in (0, 7, 8):
+            self._feed_audio(n)
+            self.assertFalse(self.mic.begin(app="antigravity", audio_key=b"unit")["triggered"])
+            self.assertTrue(self.mic.end()["already"])
+            self.assertEqual(self.device, 1)
+        self.mic._hk.tap.assert_not_called()
+        self.mic._open_stream.assert_not_called()
+
+    def _feed_audio(self, n):
         import hmac, struct
         def receive(timeout):
             frames = []
@@ -165,12 +176,30 @@ class WirelessMicTest(unittest.TestCase):
         self.mic._hk.tap.side_effect = lambda key: events.append((key,clock[0]))
         with patch("mic_relay.time.monotonic", side_effect=lambda: clock[0]), patch("mic_relay.time.sleep", side_effect=advance):
             for _ in range(2):
-                self._feed_gemini(9)
+                self._feed_audio(9)
                 self.assertTrue(self.mic.begin(app="gemini", audio_key=b"unit")["triggered"])
                 self.assertEqual(len(self.mic._buf), 9*640)
                 self.mic._buf.clear()
                 self.assertTrue(self.mic.end()["ok"])
         self.assertEqual([key for key,_ in events], ["cmd+d"]*4)
+        for a,b in zip(events,events[1:]):
+            self.assertGreaterEqual(b[1]-a[1], 1.1999)
+
+    def test_antigravity_two_fast_recordings_buffer_audio_and_space_all_taps(self):
+        self.front.return_value = "com.google.antigravity"
+        clock = [100.0]
+        def advance(seconds):
+            clock[0] += seconds
+        events = []
+        self.mic._hk.tap.side_effect = lambda key: events.append((key,clock[0]))
+        with patch("mic_relay.time.monotonic", side_effect=lambda: clock[0]), patch("mic_relay.time.sleep", side_effect=advance):
+            for _ in range(2):
+                self._feed_audio(9)
+                self.assertTrue(self.mic.begin(app="antigravity", audio_key=b"unit")["triggered"])
+                self.assertEqual(len(self.mic._buf), 9*640)
+                self.mic._buf.clear()
+                self.assertTrue(self.mic.end("127.0.0.1")["ok"])
+        self.assertEqual([key for key,_ in events], ["ctrl+m"]*4)
         for a,b in zip(events,events[1:]):
             self.assertGreaterEqual(b[1]-a[1], 1.1999)
 

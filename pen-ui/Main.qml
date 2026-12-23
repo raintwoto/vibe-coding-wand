@@ -14,6 +14,24 @@ Rectangle {
     Timer { id: noticeTimer; interval: 2400; onTriggered: root.notice = "" }
     property string dictationApp: "chatgpt"
     property bool sendReady: false
+    property bool appLocked: false
+    property string tappedApp: ""
+    Timer { id: tapWindow; interval: 420; onTriggered: root.tappedApp = "" }
+    function resetTap() { tappedApp = ""; tapWindow.stop() }
+    function appTap(name) {
+        if (recording || mouseActive || shutdownStage || !screenOn || showSettings) return
+        var twice = tapWindow.running && tappedApp === name
+        if (twice) {
+            resetTap()
+            sendAction({action:"dictation_app", app:name, double_tap:true})
+            return
+        }
+        tappedApp = name
+        tapWindow.restart()
+        if (appLocked) return
+        if (mouseEnabled) sendAction({action:"select_mouse", enabled:false})
+        if (dictationApp !== name) sendAction({action:"dictation_app", app:name})
+    }
     readonly property bool tapRecording: dictationApp === "skydive" || dictationApp === "antigravity"
     property bool showSettings: false
     property real shiftX: 0
@@ -22,6 +40,12 @@ Rectangle {
     function swipe(dx,dy) {
         if (recording || mouseActive || shutdownStage || !screenOn) return
         if (dy < -36 && -dy > Math.abs(dx)) {
+            resetTap()
+            if (appLocked) {
+                notice = "双击当前应用解锁"
+                noticeTimer.restart()
+                return
+            }
             showSettings = true
         }
     }
@@ -41,7 +65,7 @@ Rectangle {
         repeat: true
         onTriggered: root.blinking = !root.blinking
     }
-    onScreenOnChanged: if (!screenOn) { blinking = false; disarm() }
+    onScreenOnChanged: if (!screenOn) { resetTap(); blinking = false; disarm() }
     onShowSettingsChanged: { blinking = false; disarm() }
     property bool connected: false
     property bool mouseEnabled: false
@@ -96,29 +120,10 @@ Rectangle {
     property string wifiStatusMsg: ""
     property string wifiPwdTargetSsid: ""
     property string wifiPwdInput: ""
-    property int kbMode: 0 // 0=abc, 1=ABC, 2=123
+    property int kbMode: 0 // 0=abc, 1=ABC, 2=123, 3=symbols
     property bool btScanning: false
     property var btDevices: []
     property string btStatusMsg: ""
-
-    readonly property var kbKeysLower: [
-        "a","b","c","d","e","f","g",
-        "h","i","j","k","l","m","n",
-        "o","p","q","r","s","t","u",
-        "v","w","x","y","z","_","-"
-    ]
-    readonly property var kbKeysUpper: [
-        "A","B","C","D","E","F","G",
-        "H","I","J","K","L","M","N",
-        "O","P","Q","R","S","T","U",
-        "V","W","X","Y","Z",".","@"
-    ]
-    readonly property var kbKeysNum: [
-        "1","2","3","4","5","6","7",
-        "8","9","0","!","@","#","$",
-        "%","^","&","*","(",")","-",
-        "_","+","=",".",",","?","/"
-    ]
 
     function rssiToBars(rssi) {
         if (rssi >= -55) return 4;
@@ -181,13 +186,14 @@ Rectangle {
             if (msg.type === "hud_snapshot") {
                 root.connected = !!msg.connected && msg.transport === "wifi"
                 var focusText = String(msg.focus || "")
-                if (focusText !== root.lastFocus && (focusText.indexOf("请先切到") === 0 ||
-                    focusText.indexOf("草稿") === 0 || focusText === "请点选草稿输入框" ||
+                if (focusText !== root.lastFocus && (focusText.indexOf("请先切到") === 0 || focusText === "请回到原录音窗口" ||
+                    focusText.indexOf("请再次") === 0 || focusText.indexOf("草稿") === 0 || focusText === "请点选草稿输入框" ||
                     focusText === "请开启辅助功能")) {
                     root.notice = focusText
                     noticeTimer.restart()
                 }
                 root.lastFocus = focusText
+                root.appLocked = !!msg.app_locked
                 root.sendReady = !!msg.send_ready
                 root.dictationApp = msg.dictation_app || "chatgpt"
                 root.penLabel = String(msg.pen_label || "")
@@ -251,11 +257,11 @@ Rectangle {
         anchors.centerIn: parent
         visible: root.screenOn
 
-        // Keep the label in a fixed band, above all settings and modal pages.
+        // Settings use the entire display.
         Rectangle {
             id: labelBand
             z: 300
-            visible: root.penLabel !== "" && (root.showSettings || root.shutdownStage || root.recording || root.mouseActive)
+            visible: root.penLabel !== "" && (!root.showSettings && (root.shutdownStage || root.recording || root.mouseActive))
             width: 170; height: 34
             color: "black"
             Text {
@@ -283,7 +289,7 @@ Rectangle {
         anchors.fill: parent
         transform: Scale {
             origin.y: 320
-            yScale: root.penLabel !== "" && (root.showSettings || root.shutdownStage > 0) ? 286/320 : 1
+            yScale: root.penLabel !== "" && (!root.showSettings && root.shutdownStage > 0) ? 286/320 : 1
         }
         MouseArea {
             anchors.fill: parent
@@ -302,7 +308,7 @@ Rectangle {
         Loader {
             anchors.fill: parent
             active: root.showSettings
-            visible: active && !root.shutdownStage && root.subPage === ""
+            visible: active && !root.shutdownStage
             sourceComponent: settingsPage
         }
         Rectangle {
@@ -311,963 +317,19 @@ Rectangle {
             color: "#171822"; border.color: root.accent; z: 12
             Text { anchors.centerIn: parent; color: root.colPlatinum; font.family: root.face; font.pixelSize: 11; text: root.notice }
         }
+        Text {
+            visible: home.visible && root.appLocked && !root.recording
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 303; text: "双击切换 · 当前解锁"
+            color: "#9FFAD2"; font.family: root.face; font.pixelSize: 10
+        }
         // The chevron indicates the upward gesture for settings.
         Item {
-            visible: home.visible
+            visible: home.visible && !root.appLocked
             x: 78; y: 308
             Repeater {
                 model: 5
                 Rectangle { x: index*3; y: Math.abs(index-2)*2; width: 3; height: 2; color: "#9FFAD2" }
-            }
-        }
-        Text {
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: 3
-            font.family: root.familyBold
-            font.pixelSize: 12
-            color: root.colPlatinum
-            visible: root.subPage !== ""
-            text: root.subPage === "wifi" ? "Wi-Fi" : root.subPage === "bt" ? "蓝牙" : "提示音"
-        }
-        // SUBPAGE A: WI-FI SCAN & CONNECT (z: 82)
-        // ====================================================================
-        Rectangle {
-            id: wifiSubPage
-            x: 0
-            y: 24
-            width: 170
-            height: 296
-            color: root.colBg
-            visible: root.subPage === "wifi"
-            z: 82
-
-            // Subpage Header: [< 返回] + [扫描]
-            Rectangle {
-                x: 0
-                y: 0
-                width: 170
-                height: 30
-                color: "#0C1018"
-
-                Rectangle {
-                    anchors.bottom: parent.bottom
-                    width: parent.width
-                    height: 1
-                    color: "#1B2230"
-                }
-
-                Rectangle {
-                    x: 6
-                    y: 4
-                    width: 52
-                    height: 22
-                    radius: 0
-                    color: wifiBackTouch.pressed ? "#263042" : root.colCardHi
-                    border.width: 1
-                    border.color: "#323F57"
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "< 返回"
-                    }
-
-                    MouseArea {
-                        id: wifiBackTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            root.wifiPwdTargetSsid = "";
-                            root.wifiPwdInput = "";
-                            root.subPage = "";
-                        }
-                    }
-                }
-
-                Rectangle {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 6
-                    y: 4
-                    width: 54
-                    height: 22
-                    radius: 0
-                    color: wifiScanBtnTouch.pressed ? "#183B57" : "#0F2436"
-                    border.width: 1
-                    border.color: root.colCyan
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colCyanLight
-                        text: root.wifiScanning ? "扫描中" : "扫描"
-                    }
-
-                    MouseArea {
-                        id: wifiScanBtnTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            if (!root.wifiScanning) root.sendAction({ action: "wifi_scan" });
-                        }
-                    }
-                }
-            }
-
-            // Connection Status Strip
-            Rectangle {
-                id: wifiStatusBanner
-                x: 6
-                y: 34
-                width: 158
-                height: 22
-                radius: 0
-                color: "#0E1C2A"
-                border.width: 1
-                border.color: "#223952"
-                visible: root.wifiStatusMsg.length > 0
-
-                Text {
-                    x: 7
-                    width: 144
-                    anchors.verticalCenter: parent.verticalCenter
-                    elide: Text.ElideRight
-                    font.family: root.familySans
-                    font.pixelSize: 9
-                    color: "#CBE6FF"
-                    text: root.wifiStatusMsg
-                }
-            }
-
-            // Scanned & Saved Networks List
-            ListView {
-                x: 6
-                y: wifiStatusBanner.visible ? 60 : 35
-                width: 158
-                height: wifiStatusBanner.visible ? 230 : 255
-                clip: true
-                spacing: 5
-                boundsBehavior: Flickable.StopAtBounds
-                model: root.wifiNetworks.length
-
-                delegate: Rectangle {
-                    property var net: root.wifiNetworks[index]
-                    property string nSsid: net && net.ssid ? String(net.ssid) : ""
-                    property int nRssi: net && net.rssi !== undefined ? Number(net.rssi) : -80
-                    property bool nSec: !!(net && net.secured)
-                    property int nSaved: net && net.saved_id !== undefined ? Number(net.saved_id) : -1
-                    property bool nCur: !!(net && net.current)
-                    property int bars: root.rssiToBars(nRssi)
-
-                    width: 158
-                    height: 36
-                    radius: 0
-                    color: netRowTouch.pressed ? "#1C293B" : (nCur ? "#102336" : root.colCard)
-                    border.width: 1
-                    border.color: nCur ? root.colEmerald : (nSaved >= 0 ? "#24405C" : root.colCardBorder)
-
-                    Column {
-                        x: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 112
-                        spacing: 2
-
-                        Text {
-                            width: 112
-                            elide: Text.ElideRight
-                            font.family: root.familyBold
-                            font.pixelSize: 10
-                            font.bold: true
-                            color: nCur ? "#FFFFFF" : root.colPlatinum
-                            text: nSsid
-                        }
-
-                        Text {
-                            font.family: root.familySans
-                            font.pixelSize: 9
-                            color: nCur ? root.colEmerald : (nSaved >= 0 ? root.colCyanLight : root.colMuted)
-                            text: nCur ? "已连接" : (nSaved >= 0 ? "已保存 · 点按直连" : (nSec ? "加密 · 需密码" : "开放网络"))
-                        }
-                    }
-
-                    // Pure-QML 4-bar Vector Wi-Fi Signal Strength Meter
-                    Row {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 2
-                        height: 14
-
-                        Repeater {
-                            model: 4
-                            Rectangle {
-                                width: 3
-                                height: 4 + index * 3
-                                radius: 0
-                                anchors.bottom: parent.bottom
-                                color: (index < bars)
-                                       ? (nCur ? root.colEmerald : root.colCyan)
-                                       : "#2A3242"
-                            }
-                        }
-                    }
-
-                    MouseArea {
-                        id: netRowTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            if (nSaved >= 0 || !nSec) {
-                                root.sendAction({ action: "wifi_connect", ssid: nSsid, password: "", net_id: nSaved });
-                            } else {
-                                root.wifiPwdTargetSsid = nSsid;
-                                root.wifiPwdInput = "";
-                                root.kbMode = 0;
-                            }
-                        }
-                    }
-                }
-            }
-
-            Text {
-                anchors.centerIn: parent
-                visible: root.wifiNetworks.length === 0
-                font.family: root.familySans
-                font.pixelSize: 9
-                color: root.colMuted
-                text: root.wifiScanning ? "正在扫描周边热点..." : "未发现热点，点击扫描重试"
-            }
-
-            // Compact Touch Mini Soft Keyboard Modal (z: 86)
-            Rectangle {
-                id: miniKeyboardOverlay
-                anchors.fill: parent
-                color: "#07090E"
-                visible: root.wifiPwdTargetSsid.length > 0
-                z: 86
-
-                Text {
-                    x: 8
-                    y: 4
-                    width: 154
-                    elide: Text.ElideRight
-                    font.family: root.familyBold
-                    font.pixelSize: 9
-                    font.bold: true
-                    color: root.colCyanLight
-                    text: "输入密码: " + root.wifiPwdTargetSsid
-                }
-
-                // Clear-text Password Input Box
-                Rectangle {
-                    x: 7
-                    y: 20
-                    width: 156
-                    height: 26
-                    radius: 0
-                    color: "#0E131D"
-                    border.width: 1
-                    border.color: root.colCyan
-
-                    Text {
-                        x: 7
-                        width: 142
-                        anchors.verticalCenter: parent.verticalCenter
-                        elide: Text.ElideLeft
-                        font.family: root.familyNum
-                        font.pixelSize: 11
-                        font.bold: true
-                        color: "#FFFFFF"
-                        text: Array(root.wifiPwdInput.length + 1).join("•") + "_"
-                    }
-                }
-
-                // Action Row: [取消] [退格] [连接]
-                Row {
-                    x: 7
-                    y: 50
-                    spacing: 5
-
-                    Rectangle {
-                        width: 46
-                        height: 26
-                        radius: 0
-                        color: kbCancelTouch.pressed ? "#3D2024" : root.colCardHi
-                        border.width: 1
-                        border.color: "#3A4459"
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.colPlatinum
-                            text: "取消"
-                        }
-
-                        MouseArea {
-                            id: kbCancelTouch
-                            anchors.fill: parent
-                            onClicked: {
-                                root.wifiPwdTargetSsid = "";
-                                root.wifiPwdInput = "";
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 46
-                        height: 26
-                        radius: 0
-                        color: kbBackTouch.pressed ? "#2B364A" : root.colCardHi
-                        border.width: 1
-                        border.color: "#3A4459"
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.colCopperLight
-                            text: "退格"
-                        }
-
-                        MouseArea {
-                            id: kbBackTouch
-                            anchors.fill: parent
-                            onClicked: {
-                                if (root.wifiPwdInput.length > 0) {
-                                    root.wifiPwdInput = root.wifiPwdInput.slice(0, root.wifiPwdInput.length - 1);
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 54
-                        height: 26
-                        radius: 0
-                        color: kbOkTouch.pressed ? "#1B523E" : root.colEmeraldBg
-                        border.width: 1
-                        border.color: root.colEmerald
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.family: root.familyBold
-                            font.pixelSize: 10
-                            font.bold: true
-                            color: "#EAFFF6"
-                            text: "连接"
-                        }
-
-                        MouseArea {
-                            id: kbOkTouch
-                            anchors.fill: parent
-                            onClicked: {
-                                var target = root.wifiPwdTargetSsid;
-                                var pwd = root.wifiPwdInput;
-                                root.wifiPwdTargetSsid = "";
-                                root.wifiPwdInput = "";
-                                root.sendAction({ action: "wifi_connect", ssid: target, password: pwd, net_id: -1 });
-                            }
-                        }
-                    }
-                }
-
-                // Mode Tabs: [abc] [ABC] [123]
-                Row {
-                    x: 7
-                    y: 81
-                    spacing: 5
-
-                    Repeater {
-                        model: ["abc", "ABC", "123"]
-                        Rectangle {
-                            width: 48
-                            height: 21
-                            radius: 0
-                            color: root.kbMode === index ? "#12324A" : root.colCard
-                            border.width: 1
-                            border.color: root.kbMode === index ? root.colCyan : root.colCardBorder
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyNum
-                                font.pixelSize: 9
-                                font.bold: true
-                                color: root.kbMode === index ? "#FFFFFF" : root.colMuted
-                                text: modelData
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: root.kbMode = index
-                            }
-                        }
-                    }
-                }
-
-                // 4x7 Touch Key Grid (generous 21x42 keys!)
-                Grid {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    y: 107
-                    columns: 7
-                    columnSpacing: 2
-                    rowSpacing: 4
-
-                    Repeater {
-                        model: 28
-                        Rectangle {
-                            property string ch: root.kbMode === 0
-                                                ? root.kbKeysLower[index]
-                                                : (root.kbMode === 1 ? root.kbKeysUpper[index] : root.kbKeysNum[index])
-                            width: 21
-                            height: 42
-                            radius: 0
-                            color: keyTap.pressed ? "#1C496B" : "#151B26"
-                            border.width: 1
-                            border.color: keyTap.pressed ? root.colCyan : "#273144"
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyNum
-                                font.pixelSize: 12
-                                font.bold: true
-                                color: "#F0F4FA"
-                                text: ch
-                            }
-
-                            MouseArea {
-                                id: keyTap
-                                anchors.fill: parent
-                                onClicked: {
-                                    if (root.wifiPwdInput.length < 63) {
-                                        root.wifiPwdInput = root.wifiPwdInput + ch;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ====================================================================
-        // SUBPAGE B: BLUETOOTH SCAN & CONNECT (z: 82)
-        // ====================================================================
-        Rectangle {
-            id: btSubPage
-            x: 0
-            y: 24
-            width: 170
-            height: 296
-            color: root.colBg
-            visible: root.subPage === "bt"
-            z: 82
-
-            // Subpage Header: [< 返回] + [开关] + [扫描]
-            Rectangle {
-                x: 0
-                y: 0
-                width: 170
-                height: 30
-                color: "#0C1018"
-
-                Rectangle {
-                    anchors.bottom: parent.bottom
-                    width: parent.width
-                    height: 1
-                    color: "#1B2230"
-                }
-
-                Rectangle {
-                    x: 5
-                    y: 4
-                    width: 48
-                    height: 22
-                    radius: 0
-                    color: btBackTouch.pressed ? "#263042" : root.colCardHi
-                    border.width: 1
-                    border.color: "#323F57"
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "< 返回"
-                    }
-
-                    MouseArea {
-                        id: btBackTouch
-                        anchors.fill: parent
-                        onClicked: root.subPage = ""
-                    }
-                }
-
-                Rectangle {
-                    x: 58
-                    y: 4
-                    width: 46
-                    height: 22
-                    radius: 0
-                    color: root.btEnabled ? "#113326" : "#222733"
-                    border.width: 1
-                    border.color: root.btEnabled ? root.colEmerald : "#3B4559"
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.btEnabled ? "#EAFFF6" : root.colMuted
-                        text: root.btEnabled ? "已开启" : "已关闭"
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        onClicked: root.sendAction({ action: "bt_toggle", enabled: !root.btEnabled })
-                    }
-                }
-
-                Rectangle {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 5
-                    y: 4
-                    width: 54
-                    height: 22
-                    radius: 0
-                    color: btScanBtnTouch.pressed ? "#183B57" : "#0F2436"
-                    border.width: 1
-                    border.color: root.colCyan
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colCyanLight
-                        text: root.btScanning ? "扫描中" : "扫描"
-                    }
-
-                    MouseArea {
-                        id: btScanBtnTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            if (!root.btScanning) root.sendAction({ action: "bt_scan" });
-                        }
-                    }
-                }
-            }
-
-            // Local Device Info Strip
-            Rectangle {
-                x: 6
-                y: 34
-                width: 158
-                height: 34
-                radius: 0
-                color: root.colCard
-                border.width: 1
-                border.color: root.colCardBorder
-
-                Column {
-                    x: 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
-
-                    Text {
-                        width: 142
-                        elide: Text.ElideRight
-                        font.family: root.familyNum
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "本机: VibeCodingWand-TR205"
-                    }
-
-                    Text {
-                        width: 142
-                        elide: Text.ElideRight
-                        font.family: root.familyNum
-                        font.pixelSize: 9
-                        color: root.colCyanLight
-                        text: "MAC: " + (root.btMac.length > 0 ? root.btMac : "初始化中...")
-                    }
-                }
-            }
-
-            // BT Action Feedback Banner
-            Rectangle {
-                id: btStatusBanner
-                x: 6
-                y: 72
-                width: 158
-                height: 22
-                radius: 0
-                color: "#0E1C2A"
-                border.width: 1
-                border.color: "#223952"
-                visible: root.btStatusMsg.length > 0
-
-                Text {
-                    x: 7
-                    width: 144
-                    anchors.verticalCenter: parent.verticalCenter
-                    elide: Text.ElideRight
-                    font.family: root.familySans
-                    font.pixelSize: 9
-                    color: "#CBE6FF"
-                    text: root.btStatusMsg
-                }
-            }
-
-            // Scanned Bluetooth Devices List
-            ListView {
-                x: 6
-                y: btStatusBanner.visible ? 98 : 73
-                width: 158
-                height: btStatusBanner.visible ? 192 : 217
-                clip: true
-                spacing: 5
-                boundsBehavior: Flickable.StopAtBounds
-                model: root.btDevices.length
-
-                delegate: Rectangle {
-                    property var dev: root.btDevices[index]
-                    property string dName: dev && dev.name ? String(dev.name) : "未知设备"
-                    property string dMac: dev && dev.mac ? String(dev.mac) : ""
-                    property bool dCon: !!(dev && dev.connected)
-
-                    width: 158
-                    height: 38
-                    radius: 0
-                    color: btDevTouch.pressed ? "#1C293B" : (dCon ? "#102336" : root.colCard)
-                    border.width: 1
-                    border.color: dCon ? root.colEmerald : root.colCardBorder
-
-                    Column {
-                        x: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 108
-                        spacing: 2
-
-                        Text {
-                            width: 108
-                            elide: Text.ElideRight
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: dCon ? "#FFFFFF" : root.colPlatinum
-                            text: dName
-                        }
-
-                        Text {
-                            width: 108
-                            elide: Text.ElideRight
-                            font.family: root.familyNum
-                            font.pixelSize: 9
-                            color: root.colMuted
-                            text: dMac
-                        }
-                    }
-
-                    Rectangle {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 6
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 34
-                        height: 20
-                        radius: 0
-                        color: dCon ? root.colEmeraldBg : "#102638"
-                        border.width: 1
-                        border.color: dCon ? root.colEmerald : root.colCyan
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: dCon ? "#EAFFF6" : root.colCyanLight
-                            text: dCon ? "已连" : "连接"
-                        }
-                    }
-
-                    MouseArea {
-                        id: btDevTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            root.sendAction({ action: "bt_connect_device", mac: dMac, name: dName });
-                        }
-                    }
-                }
-            }
-
-            Text {
-                anchors.horizontalCenter: parent.horizontalCenter
-                y: 168
-                visible: root.btDevices.length === 0
-                font.family: root.familySans
-                font.pixelSize: 9
-                color: root.colMuted
-                text: root.btScanning ? "正在扫描周边蓝牙设备..." : "点右上角扫描发现周边蓝牙"
-            }
-        }
-
-        // ====================================================================
-        // SUBPAGE C: NOTIFICATION SOUND SETTINGS (z: 82)
-        // ====================================================================
-        Rectangle {
-            id: notifySubPage
-            x: 0
-            y: 24
-            width: 170
-            height: 296
-            color: root.colBg
-            visible: root.subPage === "notify"
-            z: 82
-
-            // Subpage Header: [< 返回] + 提示音设置
-            Rectangle {
-                x: 0
-                y: 0
-                width: 170
-                height: 30
-                color: "#0C1018"
-
-                Rectangle {
-                    anchors.bottom: parent.bottom
-                    width: parent.width
-                    height: 1
-                    color: "#1B2230"
-                }
-
-                Rectangle {
-                    x: 6
-                    y: 4
-                    width: 52
-                    height: 22
-                    radius: 0
-                    color: notifyBackTouch.pressed ? "#263042" : root.colCardHi
-                    border.width: 1
-                    border.color: "#323F57"
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "< 返回"
-                    }
-
-                    MouseArea {
-                        id: notifyBackTouch
-                        anchors.fill: parent
-                        onClicked: root.subPage = ""
-                    }
-                }
-
-                Text {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    font.family: root.familyBold
-                    font.pixelSize: 9
-                    font.bold: true
-                    color: root.colMuted
-                    text: "双向同步插件"
-                }
-            }
-
-            Column {
-                anchors.horizontalCenter: parent.horizontalCenter
-                y: 38
-                width: 156
-                spacing: 10
-
-                // Section 1: Task Complete Notification
-                Rectangle {
-                    width: 156
-                    height: 92
-                    radius: 0
-                    color: root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    Text {
-                        x: 9
-                        y: 8
-                        font.family: root.familyBold
-                        font.pixelSize: 10
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "任务完成提醒"
-                    }
-
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 9
-                        y: 9
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        color: root.colCyanLight
-                        text: root.notifyModeLabel(root.notifyOnComplete)
-                    }
-
-                    Row {
-                        x: 8
-                        y: 28
-                        spacing: 4
-
-                        Repeater {
-                            model: [
-                                { key: "off", label: "静音" },
-                                { key: "chime", label: "提示音" },
-                                { key: "tts", label: "语音" }
-                            ]
-
-                            Rectangle {
-                                property bool active: root.notifyOnComplete === modelData.key
-                                width: 44
-                                height: 34
-                                radius: 0
-                                color: active ? "#11314A" : root.colCardHi
-                                border.width: active ? 2 : 1
-                                border.color: active ? root.colCyan : "#303B50"
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    font.family: root.familyBold
-                                    font.pixelSize: 10
-                                    font.bold: true
-                                    color: active ? "#FFFFFF" : root.colMuted
-                                    text: modelData.label
-                                }
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        root.notifyOnComplete = modelData.key;
-                                        root.sendAction({
-                                            action: "set_notify_settings",
-                                            notify_on_complete: modelData.key,
-                                            notify_on_approval: root.notifyOnApproval
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Text {
-                        x: 9
-                        y: 70
-                        width: 138
-                        elide: Text.ElideRight
-                        font.family: root.familySans
-                        font.pixelSize: 9
-                        color: root.colMuted
-                        text: "语音模式播报: 任务已完成"
-                    }
-                }
-
-                // Section 2: Approval Request Notification
-                Rectangle {
-                    width: 156
-                    height: 92
-                    radius: 0
-                    color: root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    Text {
-                        x: 9
-                        y: 8
-                        font.family: root.familyBold
-                        font.pixelSize: 10
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "需要审批提醒"
-                    }
-
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 9
-                        y: 9
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        color: root.colCopperLight
-                        text: root.notifyModeLabel(root.notifyOnApproval)
-                    }
-
-                    Row {
-                        x: 8
-                        y: 28
-                        spacing: 4
-
-                        Repeater {
-                            model: [
-                                { key: "off", label: "静音" },
-                                { key: "chime", label: "提示音" },
-                                { key: "tts", label: "语音" }
-                            ]
-
-                            Rectangle {
-                                property bool active: root.notifyOnApproval === modelData.key
-                                width: 44
-                                height: 34
-                                radius: 0
-                                color: active ? "#2B1B11" : root.colCardHi
-                                border.width: active ? 2 : 1
-                                border.color: active ? root.colCopper : "#303B50"
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    font.family: root.familyBold
-                                    font.pixelSize: 10
-                                    font.bold: true
-                                    color: active ? "#FFFFFF" : root.colMuted
-                                    text: modelData.label
-                                }
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        root.notifyOnApproval = modelData.key;
-                                        root.sendAction({
-                                            action: "set_notify_settings",
-                                            notify_on_complete: root.notifyOnComplete,
-                                            notify_on_approval: modelData.key
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Text {
-                        x: 9
-                        y: 70
-                        width: 138
-                        elide: Text.ElideRight
-                        font.family: root.familySans
-                        font.pixelSize: 9
-                        color: root.colMuted
-                        text: "语音模式播报: 请审批"
-                    }
-                }
-
-                Text {
-                    width: 156
-                    horizontalAlignment: Text.AlignHCenter
-                    font.family: root.familySans
-                    font.pixelSize: 9
-                    color: "#5C687D"
-                    text: "切至提示音可即刻试听和弦"
-                }
             }
         }
         Rectangle {
@@ -1383,8 +445,14 @@ Rectangle {
                             visible: tile.chosen
                             x: 57; y: 2; width: 19; height: 16; radius: 5
                             color: "#D2122337"
+                            Item {
+                                visible: root.appLocked
+                                Rectangle { x: 6; y: 2; width: 8; height: 8; radius: 3; color: "transparent"; border.width: 2; border.color: grid.mint }
+                                Rectangle { x: 4; y: 7; width: 12; height: 7; radius: 1; color: grid.mint }
+                                Rectangle { x: 9; y: 9; width: 2; height: 3; color: grid.color }
+                            }
                             Repeater {
-                                model: [5,7,9,7,5,3,1]
+                                model: root.appLocked ? [] : [5,7,9,7,5,3,1]
                                 Rectangle { x: 2 + index * 2; y: modelData + 1; width: 3; height: 3; color: grid.mint }
                             }
                         }
@@ -1418,9 +486,7 @@ Rectangle {
                             }
                             if (mouse.x < 0 || mouse.x >= width || mouse.y < 0 || mouse.y >= height) return
                             if (root.recording || root.mouseActive || ws.status !== WebSocket.Open) return
-                            if (root.mouseEnabled) root.sendAction({action:"select_mouse", enabled:false})
-                            if (root.dictationApp !== tile.keyName)
-                                root.sendAction({action:"dictation_app", app:tile.keyName})
+                            root.appTap(tile.keyName)
                         }
                     }
                 }
@@ -1657,599 +723,360 @@ Rectangle {
 
     Component {
         id: settingsPage
-        Item {
-            Text {
-                x: 12
-                y: 7
-                text: "< 返回"
-                color: "#F1F6FA"
-                font.family: root.familyBold
-                font.pixelSize: 15
+        Rectangle {
+            id: prefs
+            color: "#090C24"
+            readonly property color mint: "#9FFAD2"
+            readonly property color ink: "#FFF8E6"
+            readonly property bool wifi: root.subPage === "wifi"
+            readonly property bool bt: root.subPage === "bt"
+            readonly property bool typing: wifi && root.wifiPwdTargetSsid !== ""
+            readonly property bool scanning: wifi ? root.wifiScanning : root.btScanning
+            readonly property string status: wifi ? root.wifiStatusMsg : root.btStatusMsg
+            function scan() {
+                if (wifi) root.wifiStatusMsg = ""
+                else root.btStatusMsg = ""
+                root.sendAction({action: wifi ? "wifi_scan" : "bt_scan"})
             }
-            Text {
-                anchors.right: parent.right
-                anchors.rightMargin: 12
-                y: 9
-                text: (root.batteryCharging ? "充电 " : "") + root.batteryPct + "%"
-                color: root.batteryPct < 15 ? root.colCoral : root.colEmerald
-                font.family: root.familySans
-                font.pixelSize: 12
+            function back() {
+                root.disarm()
+                if (root.subPage) root.subPage = ""
+                else root.showSettings = false
             }
-            MouseArea {
-                width: 170; height: 32
-                property real start
-                onPressed: start = mouse.y
-                onReleased: if (mouse.y - start > 28 || mouse.x < 82) root.showSettings = false
+            Component.onDestruction: {
+                root.disarm()
+                root.wifiPwdInput = ""
+                root.wifiPwdTargetSsid = ""
+                root.subPage = ""
             }
+            Item {
+                visible: !prefs.typing
+                x: 4; y: 2; width: 162; height: 44
+                PixelKey { width: 62; height: 44; label: "‹ 返回"; size: 16; onTapped: prefs.back() }
+                Text {
+                    x: root.subPage ? 64 : 104; width: prefs.wifi || prefs.bt ? 49 : root.subPage ? 98 : 58; height: 44
+                    text: prefs.wifi ? "Wi-Fi" : prefs.bt ? "蓝牙" : root.subPage ? "提示音" : (root.batteryCharging ? "+" : "") + root.batteryPct + "%"
+                    color: root.batteryPct < 15 && !root.subPage ? "#FF9498" : prefs.mint
+                    font.family: root.familyBold; font.pixelSize: prefs.wifi || !root.subPage ? 16 : 18
+                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                }
+                Text {
+                    visible: !root.subPage; x: 67; height: 44; text: "设置"; font.family: root.familyBold
+                    font.pixelSize: 17; color: prefs.ink; verticalAlignment: Text.AlignVCenter
+                }
+                MouseArea {
+                    x: 63; width: 99; height: 44
+                    property real start
+                    onPressed: start = mouse.y
+                    onReleased: if (mouse.y-start > 24) prefs.back()
+                }
+                PixelKey {
+                    visible: prefs.wifi || prefs.bt
+                    x: 114; width: 48; height: 44; size: 16
+                    label: prefs.scanning ? "…" : "扫描"
+                    selected: true; enabled: !prefs.scanning
+                    onTapped: prefs.scan()
+                }
+            }
+
+            Flickable {
+                x: 4; y: 50; width: 162; height: 270
+                visible: root.subPage === ""
+                objectName: "settingsScroll"
+                contentWidth: width; contentHeight: cards.height+8
+                flickableDirection: Flickable.VerticalFlick
+                clip: true; boundsBehavior: Flickable.StopAtBounds
+                onMovementStarted: root.disarm()
+                Column {
+                    id: cards
+                    width: 162; spacing: 5
+                    Row {
+                        spacing: 4
+                        Repeater {
+                            model: ["话筒", "笔鼠"]
+                            PixelKey {
+                                width: 79; height: 50; label: modelData; size: 17
+                                selected: root.mouseEnabled === (index === 1)
+                                picture: index ? "assets/pixel-mouse.png" : "assets/pixel-cat.png"
+                                onTapped: if (!selected && !root.recording && !root.mouseActive)
+                                    root.sendAction({action:"select_mouse", enabled:index === 1})
+                            }
+                        }
+                    }
+                    Row {
+                        spacing: 4
+                        PixelKey {
+                            width: 104; height: 58; label: "Wi-Fi  ›"; detail: root.wifiSsid || "选择网络"
+                            tile: "#172954"; line: "#679CE6"
+                            onTapped: { root.subPage = "wifi"; prefs.scan() }
+                        }
+                        PixelKey { width: 54; height: 58; label: "重连"; size: 17; onTapped: root.sendAction({action:"wifi_reconnect"}) }
+                    }
+                    Row {
+                        spacing: 4
+                        PixelKey {
+                            width: 104; height: 48; label: "蓝牙  ›"
+                            tile: "#32225E"; line: "#9271D9"
+                            onTapped: { root.subPage = "bt"; prefs.scan() }
+                        }
+                        PixelKey {
+                            width: 54; height: 48; label: root.btEnabled ? "已开" : "已关"; size: 17
+                            selected: root.btEnabled
+                            onTapped: root.sendAction({action:"bt_toggle", enabled:!root.btEnabled})
+                        }
+                    }
+                    Repeater {
+                        model: 2
+                        Rectangle {
+                            id: adjust
+                            property bool sound: index === 1
+                            property int value: sound ? root.volumePct : root.brightnessPct
+                            width: 162; height: 92; color: "#11163A"
+                            function change(delta) {
+                                if (sound) root.sendAction({action:"set_volume",volume:Math.max(0,Math.min(100,value+delta*10))})
+                                else root.sendAction({action:"set_brightness",pct:Math.max(20,Math.min(100,value+delta*15))})
+                            }
+                            Text {
+                                x: 7; y: 5; text: adjust.sound ? "扬声器音量" : "屏幕亮度"
+                                font.family: root.familyBold; font.pixelSize: 17; color: prefs.ink
+                            }
+                            Text {
+                                anchors.right: parent.right; anchors.rightMargin: 7; y: 5
+                                text: adjust.value+"%"; font.family: root.familyBold; font.pixelSize: 17; color: prefs.mint
+                            }
+                            Rectangle {
+                                x: 5; y: 33; width: 152; height: 4; color: "#484986"
+                                Rectangle { height: 4; width: Math.round(152*adjust.value/100); color: adjust.sound ? "#FFA6D7" : "#FFD987" }
+                            }
+                            Row {
+                                x: 3; y: 41; spacing: 3
+                                PixelKey { width: adjust.sound ? 48 : 76; label: "−"; size: 26; onTapped: adjust.change(-1) }
+                                PixelKey {
+                                    visible: adjust.sound; width: 54; label: adjust.value ? "静音" : "恢复"; size: 17
+                                    selected: !adjust.value; tint: "#FFA6D7"
+                                    onTapped: root.sendAction({action:"set_volume",volume:adjust.value ? 0 : 80})
+                                }
+                                PixelKey { width: adjust.sound ? 48 : 76; label: "+"; size: 26; onTapped: adjust.change(1) }
+                            }
+                        }
+                    }
+                    PixelKey {
+                        label: "提示音  ›"; height: 62; detail: "完成 · " + root.notifyModeLabel(root.notifyOnComplete)
+                        onTapped: root.subPage = "notify"
+                    }
+                    PixelKey {
+                        label: root.stockArmed ? "再次点击确认" : "切回原系统"; tint: "#FFD987"; selected: true
+                        onTapped: {
+                            root.poweroffArmed = false
+                            if (root.stockArmed) { root.stockArmed = false; root.sendAction({action:"switch_stock"}) }
+                            else { root.stockArmed = true; stockTimer.restart() }
+                        }
+                    }
+                    PixelKey {
+                        label: root.poweroffArmed ? "再次确认关机" : "安全关机"; tint: "#FF9498"; selected: true
+                        onTapped: {
+                            root.stockArmed = false
+                            if (root.poweroffArmed) { root.poweroffArmed = false; root.sendAction({action:"poweroff"}) }
+                            else { root.poweroffArmed = true; poweroffDisarmTimer.restart() }
+                        }
+                    }
+                }
+            }
+
+            Item {
+                visible: root.subPage === "notify"
+                x: 4; y: 50; width: 162; height: 270
+                Repeater {
+                    model: ["任务完成提醒", "需要审批提醒"]
+                    Item {
+                        id: eventRow
+                        property bool approval: index === 1
+                        y: index*109; width: 162; height: 102
+                        Text {
+                            text: modelData; font.family: root.familyBold; font.pixelSize: 18; color: prefs.ink
+                            y: 6; x: 4
+                        }
+                        Row {
+                            y: 39; spacing: 3
+                            Repeater {
+                                model: ["off","chime","tts"]
+                                PixelKey {
+                                    width: index === 1 ? 60 : 48; height: 57; size: 16
+                                    label: root.notifyModeLabel(modelData)
+                                    selected: (eventRow.approval ? root.notifyOnApproval : root.notifyOnComplete) === modelData
+                                    onTapped: {
+                                        if (eventRow.approval) root.notifyOnApproval = modelData
+                                        else root.notifyOnComplete = modelData
+                                        root.sendAction({action:"set_notify_settings",notify_on_complete:root.notifyOnComplete,notify_on_approval:root.notifyOnApproval})
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    y: 225; width: 162; text: "点提示音可试听"
+                    horizontalAlignment: Text.AlignHCenter; color: prefs.mint
+                    font.family: root.face; font.pixelSize: 16
+                }
+            }
+
+            Item {
+                x: 4; y: 50; width: 162; height: 270
+                visible: (prefs.wifi || prefs.bt) && !prefs.typing
+                Text {
+                    id: identity
+                    width: 162; height: text ? 26 : 0
+                    text: prefs.wifi ? root.wifiIp : root.btMac
+                    font.family: root.familyBold; font.pixelSize: 15; color: "#C6D8FF"
+                    horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+                }
+                Text {
+                    id: statusLine
+                    y: identity.height; width: 162; height: text ? implicitHeight+6 : 0
+                    text: prefs.status; textFormat: Text.PlainText
+                    font.family: root.face; font.pixelSize: 15; color: "#FFD987"
+                    wrapMode: Text.WrapAnywhere; maximumLineCount: 3; elide: Text.ElideRight
+                }
+                ListView {
+                    id: devices
+                    y: statusLine.y+statusLine.height; width: 162; height: parent.height-y
+                    clip: true; spacing: 5; boundsBehavior: Flickable.StopAtBounds
+                    model: prefs.wifi ? root.wifiNetworks : (prefs.bt ? root.btDevices : [])
+                    delegate: PixelKey {
+                        id: device
+                        property var entry: modelData || ({})
+                        property int saved: entry.saved_id === undefined ? -1 : Number(entry.saved_id)
+                        property int bars: root.rssiToBars(entry.rssi === undefined ? -80 : entry.rssi)
+                        height: 64; leftAligned: true; size: 17
+                        label: prefs.wifi ? (entry.ssid || "隐藏网络") : (entry.name || "未知设备")
+                        selected: !!(prefs.wifi ? entry.current : entry.connected)
+                        detail: prefs.wifi ? (selected ? "已连接" : saved >= 0 ? "已保存" : entry.secured ? "输入密码" : "开放网络")
+                                           : (selected ? "已连接" : (entry.mac || "连接"))
+                        Row {
+                            visible: prefs.wifi; x: 126; y: 38; height: 15; spacing: 2
+                            Repeater {
+                                model: 4
+                                Rectangle {
+                                    width: 4; height: 5+index*3; anchors.bottom: parent.bottom
+                                    color: index < device.bars ? prefs.mint : "#4F5485"
+                                }
+                            }
+                        }
+                        onTapped: {
+                            if (prefs.bt) root.sendAction({action:"bt_connect_device",mac:entry.mac,name:label})
+                            else if (entry.ssid) {
+                                if (saved >= 0 || !entry.secured)
+                                    root.sendAction({action:"wifi_connect",ssid:entry.ssid,password:"",net_id:saved})
+                                else {
+                                    root.wifiPwdInput = ""
+                                    root.kbMode = 0
+                                    root.wifiPwdTargetSsid = entry.ssid
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        visible: devices.count === 0; anchors.centerIn: parent
+                        font.family: root.face; font.pixelSize: 16; color: "#C6D8FF"
+                        text: prefs.scanning ? "正在扫描…" : "点击扫描重试"
+                    }
+                }
+            }
+
             Loader {
-                x: 0; y: 32; width: 170; height: 270
-                sourceComponent: cardSettingsComp
+                anchors.fill: parent
+                active: prefs.typing
+                sourceComponent: passwordPad
             }
         }
     }
 
     Component {
-        id: cardSettingsComp
-
-        Flickable {
-            anchors.fill: parent
-            contentWidth: 170
-            contentHeight: settingsCol.height + 12
-            flickableDirection: Flickable.VerticalFlick
-            onMovementStarted: root.disarm()
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-
-            Column {
-                id: settingsCol
-                anchors.horizontalCenter: parent.horizontalCenter
-                y: 4
-                width: 156
-                spacing: 6
-
-                Rectangle {
-                    width: 156; height: 64
-                    color: root.colCard
-                    border.color: root.colCardBorder
-                    Text {
-                        x: 7; y: 3
-                        font.family: root.face; font.pixelSize: 10
-                        color: root.colPlatinum; text: "输入模式"
-                    }
-                    Repeater {
-                        model: ["话筒", "笔鼠"]
-                        Rectangle {
-                            x: 6 + index * 74; y: 20
-                            width: 70; height: 38
-                            readonly property bool isMouse: index === 1
-                            readonly property bool chosen: root.mouseEnabled === isMouse
-                            readonly property color tint: isMouse ? "#99CBFF" : "#FFB17F"
-                            color: chosen ? (isMouse ? "#223753" : "#432C24") : "#11121A"
-                            border.color: chosen ? tint : root.colCardBorder
-                            Image {
-                                x: 5; anchors.verticalCenter: parent.verticalCenter
-                                width: 26; height: 26
-                                source: parent.isMouse ? "assets/pixel-mouse.png" : "assets/pixel-cat.png"
-                                fillMode: Image.PreserveAspectFit
-                                smooth: false
-                            }
-                            Text {
-                                x: 35; anchors.verticalCenter: parent.verticalCenter
-                                text: modelData
-                                font.family: root.face; font.pixelSize: 14
-                                color: parent.chosen ? parent.tint : root.colMuted
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                enabled: !root.recording && !root.mouseActive && !parent.chosen
-                                onClicked: root.sendAction({action:"select_mouse", enabled:parent.isMouse})
-                            }
+        id: passwordPad
+        Rectangle {
+            id: pad
+            color: "#090C24"
+            property int page: 0
+            readonly property bool digits: root.kbMode === 2
+            readonly property string chars: {
+                if (digits) return "123456789.0-"
+                if (root.kbMode === 3) return page ? "[]{}<>:;~^|\\`'\"." : "!@#$%&*()-_+=,?/"
+                var lower = page ? "qrstuvwxyz_-.@! " : "abcdefghijklmnop"
+                return root.kbMode === 1 ? lower.toUpperCase() : lower
+            }
+            function closePad() {
+                root.wifiPwdTargetSsid = ""
+                root.wifiPwdInput = ""
+            }
+            Text {
+                x: 4; width: 132; height: 24
+                text: "密码 · " + root.wifiPwdTargetSsid; textFormat: Text.PlainText
+                font.family: root.familyBold; font.pixelSize: 15; color: "#9FFAD2"
+                verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+            }
+            Text {
+                x: 136; width: 30; height: 24; text: root.wifiPwdInput.length || ""
+                color: "#FFF8E6"; font.family: root.familyBold; font.pixelSize: 16
+                horizontalAlignment: Text.AlignRight; verticalAlignment: Text.AlignVCenter
+            }
+            Rectangle {
+                x: 3; y: 25; width: 115; height: 40; color: "#0B283E"; border.color: "#9FFAD2"; border.width: 2
+                Text {
+                    x: 5; width: 105; height: 40; verticalAlignment: Text.AlignVCenter
+                    font.family: root.face; font.pixelSize: root.wifiPwdInput ? 20 : 16; color: "#FFF8E6"
+                    text: root.wifiPwdInput ? Array(root.wifiPwdInput.length+1).join("•") : "输入密码"
+                    elide: Text.ElideLeft
+                }
+            }
+            PixelKey {
+                x: 120; y: 25; width: 47; height: 40; label: "删除"; size: 16
+                tile: "#452244"; line: "#DF84AB"; tint: "#FFADCA"
+                onTapped: root.wifiPwdInput = root.wifiPwdInput.slice(0,-1)
+            }
+            Row {
+                x: 2; y: 68; spacing: 2
+                Repeater {
+                    model: ["abc","ABC","123","#+="]
+                    PixelKey {
+                        width: 40; height: 38; size: 16; label: modelData
+                        selected: root.kbMode === index
+                        onTapped: {
+                            if (root.kbMode >= 2 || index >= 2) pad.page = 0
+                            root.kbMode = index
                         }
                     }
                 }
-
-                // 1. Wi-Fi Card (Tap card body -> open Wi-Fi scan/connect subpage!)
-                Rectangle {
-                    width: 156
-                    height: 46
-                    radius: 0
-                    color: wifiOpenTouch.pressed ? "#1B2638" : root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    MouseArea {
-                        id: wifiOpenTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            root.wifiStatusMsg = "";
-                            root.subPage = "wifi";
-                            root.sendAction({ action: "wifi_scan" });
-                        }
-                    }
-
-                    Column {
-                        x: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 96
-                        spacing: 2
-
-                        Text {
-                            width: 96
-                            elide: Text.ElideRight
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.colPlatinum
-                            text: "Wi-Fi: " + (root.wifiSsid.length > 0 ? root.wifiSsid : "点按搜网 >")
-                        }
-
-                        Text {
-                            width: 96
-                            elide: Text.ElideRight
-                            font.family: root.familyNum
-                            font.pixelSize: 9
-                            color: root.colMuted
-                            text: root.wifiIp.length > 0 ? (root.wifiIp + " >") : "点按管理热点 >"
-                        }
-                    }
-
-                    Rectangle {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 6
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 44
-                        height: 26
-                        radius: 0
-                        color: wifiReTouch.pressed ? "#1B3A54" : "#112436"
-                        border.width: 1
-                        border.color: root.colCyan
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.colCyanLight
-                            text: "重连"
-                        }
-
-                        MouseArea {
-                            id: wifiReTouch
-                            anchors.fill: parent
-                            onClicked: root.sendAction({ action: "wifi_reconnect" })
-                        }
+            }
+            Grid {
+                x: pad.digits ? 3 : 2; y: 109; columns: pad.digits ? 3 : 4; spacing: 2
+                Repeater {
+                    model: pad.chars.length
+                    PixelKey {
+                        property string letter: pad.chars.charAt(index)
+                        width: pad.digits ? 53 : 40; height: 41
+                        label: letter === " " ? "空格" : letter
+                        size: letter === " " ? 15 : 23
+                        tile: "#20255E"; line: "#55559D"
+                        onTapped: if (root.wifiPwdInput.length < 63) root.wifiPwdInput += letter
                     }
                 }
-
-                // 2. Bluetooth Card (Tap card body -> open Bluetooth scan/connect subpage!)
-                Rectangle {
-                    width: 156
-                    height: 46
-                    radius: 0
-                    color: btOpenTouch.pressed ? "#1B2638" : root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    MouseArea {
-                        id: btOpenTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            root.btStatusMsg = "";
-                            root.subPage = "bt";
-                            root.sendAction({ action: "bt_scan" });
-                        }
-                    }
-
-                    Column {
-                        x: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 96
-                        spacing: 2
-
-                        Text {
-                            width: 96
-                            elide: Text.ElideRight
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.colPlatinum
-                            text: "蓝牙管理  >"
-                        }
-
-                        Text {
-                            width: 96
-                            elide: Text.ElideRight
-                            font.family: root.familyNum
-                            font.pixelSize: 9
-                            color: root.colMuted
-                            text: root.btMac.length > 0 ? root.btMac : "TR205"
-                        }
-                    }
-
-                    Rectangle {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 6
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 44
-                        height: 26
-                        radius: 0
-                        color: root.btEnabled ? "#113326" : "#222733"
-                        border.width: 1
-                        border.color: root.btEnabled ? root.colEmerald : "#3B4559"
-
-                        Text {
-                            anchors.centerIn: parent
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.btEnabled ? "#EAFFF6" : root.colMuted
-                            text: root.btEnabled ? "开启" : "关闭"
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: root.sendAction({ action: "bt_toggle", enabled: !root.btEnabled })
-                        }
-                    }
+            }
+            Row {
+                x: 2; y: 281; spacing: 2
+                PixelKey { width: pad.digits ? 82 : 48; height: 38; size: 16; label: "取消"; onTapped: pad.closePad() }
+                PixelKey {
+                    visible: !pad.digits; width: 66; height: 38; size: 16
+                    tile: "#392362"; line: "#AD81E6"
+                    label: root.kbMode === 3 ? (pad.page ? "上页" : "下页") : (pad.page ? "A–P" : "Q–Z")
+                    onTapped: pad.page = 1-pad.page
                 }
-
-                Rectangle {
-                    width: 156
-                    height: 39
-                    radius: 0
-                    color: stockSwitchTouch.pressed ? "#2A3448" : root.colCardHi
-                    border.width: 1
-                    border.color: "#3D4B66"
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 12
-                        font.bold: true
-                        color: root.stockArmed ? root.colAmber : root.colCyanLight
-                        text: root.stockArmed ? "再点一次确认切换" : "切回原系统 · 词典笔"
-                    }
-
-                    MouseArea {
-                        id: stockSwitchTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            root.poweroffArmed = false
-                            if (root.stockArmed) {
-                                root.stockArmed = false
-                                root.sendAction({ action: "switch_stock" })
-                            } else {
-                                root.stockArmed = true
-                                stockTimer.restart()
-                            }
-                        }
-                    }
-                }
-
-                // 3. Screen Brightness Card (20% - 100%, step 15%)
-                Rectangle {
-                    width: 156
-                    height: 54
-                    radius: 0
-                    color: root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    Text {
-                        x: 8
-                        y: 6
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "屏幕亮度"
-                    }
-
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
-                        y: 6
-                        font.family: root.familyNum
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colCopperLight
-                        text: String(root.brightnessPct) + "%"
-                    }
-
-                    Row {
-                        x: 8
-                        y: 23
-                        width: 140
-                        spacing: 6
-
-                        Rectangle {
-                            width: 32
-                            height: 24
-                            radius: 0
-                            color: brDownTouch.pressed ? "#2A3346" : root.colCardHi
-                            border.width: 1
-                            border.color: "#36425A"
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyNum
-                                font.pixelSize: 12
-                                font.bold: true
-                                color: root.colPlatinum
-                                text: "-"
-                            }
-
-                            MouseArea {
-                                id: brDownTouch
-                                anchors.fill: parent
-                                onClicked: {
-                                    var next = Math.max(20, root.brightnessPct - 15);
-                                    root.sendAction({ action: "set_brightness", pct: next });
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            width: 64
-                            height: 6
-                            radius: 0
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: "#252B36"
-
-                            Rectangle {
-                                width: Math.max(6, Math.round(64 * (Math.max(20, Math.min(100, root.brightnessPct)) / 100.0)))
-                                height: parent.height
-                                radius: 0
-                                color: root.colCopper
-                            }
-                        }
-
-                        Rectangle {
-                            width: 32
-                            height: 24
-                            radius: 0
-                            color: brUpTouch.pressed ? "#2A3346" : root.colCardHi
-                            border.width: 1
-                            border.color: "#36425A"
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyNum
-                                font.pixelSize: 12
-                                font.bold: true
-                                color: root.colPlatinum
-                                text: "+"
-                            }
-
-                            MouseArea {
-                                id: brUpTouch
-                                anchors.fill: parent
-                                onClicked: {
-                                    var next = Math.min(100, root.brightnessPct + 15);
-                                    root.sendAction({ action: "set_brightness", pct: next });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 4. Speaker Volume Card (0% - 100%, step 10% + Mute)
-                Rectangle {
-                    width: 156
-                    height: 58
-                    radius: 0
-                    color: root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    Text {
-                        x: 8
-                        y: 6
-                        font.family: root.familyBold
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.colPlatinum
-                        text: "扬声器音量"
-                    }
-
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
-                        y: 6
-                        font.family: root.familyNum
-                        font.pixelSize: 9
-                        font.bold: true
-                        color: root.volumePct === 0 ? root.colCoral : root.colCyanLight
-                        text: root.volumePct === 0 ? "静音" : (String(root.volumePct) + "%")
-                    }
-
-                    Rectangle {
-                        x: 8
-                        y: 20
-                        width: 140
-                        height: 4
-                        radius: 0
-                        color: "#252B36"
-
-                        Rectangle {
-                            width: Math.round(140 * (Math.max(0, Math.min(100, root.volumePct)) / 100.0))
-                            height: parent.height
-                            radius: 0
-                            color: root.volumePct === 0 ? root.colCoral : root.colCyan
-                        }
-                    }
-
-                    Row {
-                        x: 8
-                        y: 28
-                        width: 140
-                        spacing: 5
-
-                        Rectangle {
-                            width: 40
-                            height: 24
-                            radius: 0
-                            color: volDownTouch.pressed ? "#2A3346" : root.colCardHi
-                            border.width: 1
-                            border.color: "#36425A"
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyNum
-                                font.pixelSize: 12
-                                font.bold: true
-                                color: root.colPlatinum
-                                text: "-"
-                            }
-
-                            MouseArea {
-                                id: volDownTouch
-                                anchors.fill: parent
-                                onClicked: {
-                                    var next = Math.max(0, root.volumePct - 10);
-                                    root.sendAction({ action: "set_volume", volume: next });
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            width: 50
-                            height: 24
-                            radius: 0
-                            color: root.volumePct === 0 ? root.colCoralBg : root.colCardHi
-                            border.width: 1
-                            border.color: root.volumePct === 0 ? root.colCoral : "#36425A"
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyBold
-                                font.pixelSize: 9
-                                font.bold: true
-                                color: root.volumePct === 0 ? "#FFECEE" : root.colPlatinum
-                                text: root.volumePct === 0 ? "取消静音" : "静音"
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: {
-                                    var next = root.volumePct === 0 ? 80 : 0;
-                                    root.sendAction({ action: "set_volume", volume: next });
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            width: 40
-                            height: 24
-                            radius: 0
-                            color: volUpTouch.pressed ? "#2A3346" : root.colCardHi
-                            border.width: 1
-                            border.color: "#36425A"
-
-                            Text {
-                                anchors.centerIn: parent
-                                font.family: root.familyNum
-                                font.pixelSize: 12
-                                font.bold: true
-                                color: root.colPlatinum
-                                text: "+"
-                            }
-
-                            MouseArea {
-                                id: volUpTouch
-                                anchors.fill: parent
-                                onClicked: {
-                                    var next = Math.min(100, root.volumePct + 10);
-                                    root.sendAction({ action: "set_volume", volume: next });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 4B. Notification Sound Settings Card (Tap -> open Notify subpage)
-                Rectangle {
-                    width: 156
-                    height: 44
-                    radius: 0
-                    color: notifyOpenTouch.pressed ? "#1B2638" : root.colCard
-                    border.width: 1
-                    border.color: root.colCardBorder
-
-                    MouseArea {
-                        id: notifyOpenTouch
-                        anchors.fill: parent
-                        onClicked: root.subPage = "notify"
-                    }
-
-                    Column {
-                        x: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 126
-                        spacing: 2
-
-                        Text {
-                            font.family: root.familyBold
-                            font.pixelSize: 9
-                            font.bold: true
-                            color: root.colPlatinum
-                            text: "提示音"
-                        }
-
-                        Text {
-                            width: 126
-                            elide: Text.ElideRight
-                            font.family: root.familySans
-                            font.pixelSize: 9
-                            color: root.colCyanLight
-                            text: "完成:" + root.notifyModeLabel(root.notifyOnComplete)
-                                  + " / 审批:" + root.notifyModeLabel(root.notifyOnApproval)
-                        }
-                    }
-
-                    Text {
-                        anchors.right: parent.right
-                        anchors.rightMargin: 10
-                        anchors.verticalCenter: parent.verticalCenter
-                        font.family: root.familyNum
-                        font.pixelSize: 11
-                        font.bold: true
-                        color: root.colMuted
-                        text: ">"
-                    }
-                }
-
-                Rectangle {
-                    width: 156
-                    height: 32
-                    radius: 0
-                    color: root.poweroffArmed ? "#7A1C24" : (pwrOffTouch.pressed ? "#521A20" : root.colCoralBg)
-                    border.width: 2
-                    border.color: root.colCoral
-
-                    Text {
-                        anchors.centerIn: parent
-                        font.family: root.familyBold
-                        font.pixelSize: 10
-                        font.bold: true
-                        color: "#FFECEE"
-                        text: root.poweroffArmed ? "再次点击确认关机?" : "安全关机"
-                    }
-
-                    MouseArea {
-                        id: pwrOffTouch
-                        anchors.fill: parent
-                        onClicked: {
-                            root.stockArmed = false
-                            if (root.poweroffArmed) {
-                                poweroffDisarmTimer.stop();
-                                root.poweroffArmed = false;
-                                root.sendAction({ action: "poweroff" });
-                            } else {
-                                root.poweroffArmed = true;
-                                poweroffDisarmTimer.restart();
-                            }
-                        }
+                PixelKey {
+                    width: pad.digits ? 82 : 48; height: 38; size: 16; label: "连接"
+                    selected: true; enabled: root.wifiPwdInput.length > 0
+                    onTapped: {
+                        root.sendAction({action:"wifi_connect",ssid:root.wifiPwdTargetSsid,password:root.wifiPwdInput,net_id:-1})
+                        pad.closePad()
                     }
                 }
             }
