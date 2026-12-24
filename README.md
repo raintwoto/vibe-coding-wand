@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.9/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.9</strong></a>　·　
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.10</strong></a>　·　
   <a href="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"><strong>下载 BlackHole 2ch</strong></a>　·　
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.9">版本说明</a>
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.10">版本说明</a>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 **只需先下载 Mac 安装包。** 打开应用后，点击「安装 BlackHole ↓」即可直接下载官方 2ch 驱动。应用也内置了 USB 刷笔工具。
 
-**从 1.3.7 或 1.3.8 升级**　点击 Mac 主窗口或菜单栏的「检查更新」即可。无需重刷笔或重新绑定。
+**从 1.3.7 至 1.3.9 升级**　点击 Mac 主窗口或菜单栏的「检查更新」即可。无需重刷笔或重新绑定。
 
 **从 1.3.6 及更早的公开版升级**　先安装新版 Mac 应用，再用 USB 连接词典笔，点击「检查 USB」→「绑定或更新」即可获得应用锁定、大字设置和新版密码键盘。
 
@@ -34,11 +34,11 @@
 
 | 下载 | 用途 |
 | --- | --- |
-| [**VibeWand 1.3.9** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.9/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
+| [**VibeWand 1.3.10** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
 | [**BlackHole 2ch 0.7.1** · 官方 PKG 直链](https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg) | 把笔的声音送入 Mac 听写应用。已安装 2ch 版可跳过 |
-| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.9/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
+| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
 
-[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.9/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
+[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
 
 > [!IMPORTANT]
 > VibeWand 采用本地签名，未经 Apple 公证。macOS 可能拦截首次打开，请先核对下载来源和校验值。刷写仅适用于已开启 ADB 的搜狗 S10（TR205），期间请保持供电。
@@ -80,7 +80,9 @@
 | Antigravity | 点按开始 | 停止，独立版再按一次发送 | ⌃M / ⌃M |
 | Skydive | 点按开始 | 停止，不发送回车 | ⌘D / ⇧⌘. |
 
-**Skydive 语音控制**　1.3.9 会核对前台进程，优先使用 Start Voice 和 Stop Voice 并检查菜单状态。停止时会重新定位到开始录音的同一个 Skydive 实例。找不到语音菜单时才使用表中的定向快捷键。
+**ChatGPT 回车**　ChatGPT 在前台时，按音量−会先聚焦当前对话的输入框，再按一次标准回车。输入框已聚焦时不会重复点击，即使建议文字尚未计入草稿，也能交给 ChatGPT 处理。
+
+**Skydive 语音控制**　VibeWand 会核对前台进程，优先使用 Start Voice 和 Stop Voice 并检查菜单状态。停止时会重新定位到开始录音的同一个 Skydive 实例。找不到语音菜单时才使用表中的定向快捷键。
 
 **双击锁定**　双击首页中的应用锁定，双击另一应用转移锁定，双击当前应用解锁。锁定时单击不能切换，上滑不能进入设置。
 

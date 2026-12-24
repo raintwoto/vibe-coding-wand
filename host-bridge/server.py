@@ -1423,11 +1423,30 @@ class HostBridgeService:
         # 1. Hotkey combinations (hotkey:ctrl+s, ctrl+z, ctrl+c, ctrl+v, enter, save, undo, ...)
         if act.startswith("hotkey:") or parse_hotkey_vks(act):
             if sys.platform == "darwin" and key == "vol_down" and act == "hotkey:enter":
-                # Post directly, without a slow System Events window-title lookup.
+                # The pen sends the same binding for ChatGPT and Gemini.
+                # Route by front application, without activating a different one.
                 keyboard = Hotkey()
                 if not keyboard.trusted():
                     return {"ok": False, "reason": "accessibility_permission_required"}
                 if not dry_run:
+                    from mic_relay import front_bundle_id, PROFILES
+                    front = await asyncio.to_thread(front_bundle_id)
+                    if not front:
+                        return {"ok": False, "reason": "unknown_foreground"}
+                    if front == PROFILES["chatgpt"]:
+                        from draft_control import chatgpt_return
+                        try:
+                            result = await asyncio.to_thread(chatgpt_return)
+                        except Exception:
+                            result = "无法定位聊天框，请重试"
+                        ok = result == "已按回车"
+                        self.hud_state["focus"] = result
+                        self.log_event(f"[key_action] ChatGPT Return: {result}")
+                        await self.push_hud_state_to_wand(speak_text="")
+                        return {"ok": ok, "kind": "hotkey", "action": act_raw,
+                                "result": {"ok": ok, "method": "chatgpt_composer", "status": result}}
+                    if await asyncio.to_thread(front_bundle_id) != front:
+                        return {"ok": False, "reason": "foreground_changed"}
                     await asyncio.to_thread(keyboard.tap, "enter")
                 res = {"ok": True, "dry_run": dry_run, "method": "macos_quartz",
                        "keycode": keyboard.parse("enter")[0][0]}

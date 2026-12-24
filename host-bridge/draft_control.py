@@ -115,13 +115,86 @@ def focus_chatgpt():
     return draft_status(focus_only=True) == "草稿框已聚焦"
 
 
+class Point(c.Structure):
+    _fields_ = [("x", c.c_double), ("y", c.c_double)]
+
+
+def _click_chat_editor(ax, editor, attr, own, same, valid):
+    # Web accessibility focus can stay on ProseMirror while a preview has
+    # keyboard focus. Hit-test the actual text surface, never a footer button.
+    ptr = c.c_void_p
+    pos, size = Point(), Point()
+    for key, kind, dest in ((b"AXPosition", 1, pos), (b"AXSize", 2, size)):
+        value = attr(editor, key)
+        if not value or not ax.AXValueGetValue(value, kind, c.byref(dest)):
+            return False
+    if not (20 <= size.x <= 10000 and 6 <= size.y <= 10000):
+        return False
+    ax.AXUIElementCreateSystemWide.restype = ptr
+    system = own(ax.AXUIElementCreateSystemWide())
+    if not system:
+        return False
+    ax.AXUIElementCopyElementAtPosition.argtypes = [ptr, c.c_float, c.c_float, c.POINTER(ptr)]
+    ax.CGEventCreateMouseEvent.argtypes = [ptr, c.c_uint32, Point, c.c_uint32]
+    ax.CGEventCreateMouseEvent.restype = ptr
+    ax.CGEventSetIntegerValueField.argtypes = [ptr, c.c_uint32, c.c_int64]
+    ax.CGEventPost.argtypes = [c.c_uint32, ptr]
+    ax.CGEventCreate.argtypes = [ptr]
+    ax.CGEventCreate.restype = ptr
+    ax.CGEventGetLocation.argtypes = [ptr]
+    ax.CGEventGetLocation.restype = Point
+    pt = Point(pos.x + size.x * .65, pos.y + size.y * .5)
+    def hits_editor():
+        hit = ptr()
+        if ax.AXUIElementCopyElementAtPosition(system, pt.x, pt.y, c.byref(hit)):
+            return False
+        node = own(hit.value)
+        for _ in range(6):
+            if same(node, editor):
+                return True
+            if not node:
+                break
+            node = attr(node, b"AXParent")
+        return False
+    if not hits_editor():
+        return False
+    events = [own(ax.CGEventCreateMouseEvent(None, kind, pt, 0)) for kind in (1, 2)]
+    if not all(events) or not valid() or not hits_editor():
+        return False
+    snapshot = own(ax.CGEventCreate(None))
+    origin = ax.CGEventGetLocation(snapshot) if snapshot else None
+    for event in events:
+        ax.CGEventSetIntegerValueField(event, 1, 1)  # kCGMouseEventClickState
+    # Electron needs WindowServer to route the mouse down to the web view.
+    if not valid() or not hits_editor():
+        return False
+    ax.CGEventPost(0, events[0])
+    time.sleep(.035)
+    ax.CGEventPost(0, events[1])
+    time.sleep(.09)
+    if origin:
+        snapshot = own(ax.CGEventCreate(None))
+        current = ax.CGEventGetLocation(snapshot) if snapshot else None
+        if current and abs(current.x - pt.x) < 2 and abs(current.y - pt.y) < 2:
+            move = own(ax.CGEventCreateMouseEvent(None, 5, origin, 0))
+            if move:
+                ax.CGEventPost(0, move)
+    return True
+
+
+def chatgpt_return():
+    """Focus this window's composer even when empty. Never replay a Return."""
+    return draft_status(target="chatgpt", send=True)
+
+
 def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False, expected_window=None):
     from mic_relay import PROFILES
     names = {"chatgpt": "ChatGPT", "gemini": "Gemini", "antigravity": "Antigravity"}
     if target not in names:
         return "不支持清空草稿"
-    if send and (target != "antigravity" or clear or focus_only or not expected_window
-                 or antigravity_window() != expected_window):
+    chat_return = send and target == "chatgpt"
+    if send and (clear or focus_only or (not chat_return and (
+            target != "antigravity" or not expected_window or antigravity_window() != expected_window))):
         return "请回到原录音窗口"
     name = names[target]
     gemini = target == "gemini"
@@ -223,7 +296,11 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False,
                                         lambda node: items(attr(node, b"AXChildren")), is_composer)
             if target != "chatgpt" or not window:
                 return None
-            if role(focus) in ("AXTextField", "AXSearchField", "AXTextArea", "AXComboBox",
+            # A preview or code viewer can itself expose a text area.
+            # Only Return may leave it, never a delete/clear operation.
+            if role(focus) == "AXTextArea" and not chat_return:
+                return None
+            if role(focus) in ("AXTextField", "AXSearchField", "AXComboBox",
                                "AXMenuItem", "AXSheet", "AXDialog"):
                 return None
             if list(items(attr(window, b"AXSheets"))):
@@ -260,9 +337,18 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False,
             ax.CGEventPostToPid(pid, keys[1])
             return "已按回车"
 
+        def unobstructed():
+            return bool(window and not list(items(attr(window, b"AXSheets")))
+                        and not same(attr(window, b"AXModal"), ptr.in_dll(cf, "kCFBooleanTrue"))
+                        and not same(attr(window, b"AXSubrole"), string(b"AXDialog")))
+
+        if chat_return and not unobstructed():
+            return missing
         editor = find_editor(focus)
         if not editor:
-            if send and _manual_return_allowed(role(focus), bool(list(items(attr(window, b"AXSheets"))))):
+            if chat_return:
+                print("[chat-return] no editor, role=" + role(focus), flush=True)
+            if send and target == "antigravity" and _manual_return_allowed(role(focus), bool(list(items(attr(window, b"AXSheets"))))):
                 def unchanged():
                     current = attr(app, b"AXFocusedUIElement")
                     return (same(current, focus) or not current and not focus) and not list(items(attr(window, b"AXSheets")))
@@ -270,7 +356,8 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False,
             return missing
 
         def same_window():
-            return (same(attr(app, b"AXFrontmost"), ptr.in_dll(cf, "kCFBooleanTrue"))
+            return ((not chat_return or unobstructed())
+                    and same(attr(app, b"AXFrontmost"), ptr.in_dll(cf, "kCFBooleanTrue"))
                     and same(attr(app, b"AXFocusedWindow"), window)
                     and same(attr(editor, b"AXWindow"), window)
                     and is_composer(editor))
@@ -278,6 +365,30 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False,
         def still_target():
             return same_window() and same(attr(app, b"AXFocusedUIElement"), editor)
 
+        if chat_return and not same(focus, editor):
+            def unchanged_focus():
+                current = attr(app, b"AXFocusedUIElement")
+                return same_window() and (same(current, focus) or not current and not focus)
+            clicked = _click_chat_editor(ax, editor, attr, own, same, unchanged_focus)
+            print("[chat-return] role=%s click=%s" % (role(focus), clicked), flush=True)
+            if not clicked:
+                return missing
+            for _ in range(8):
+                if still_target():
+                    focus = editor
+                    break
+                time.sleep(.025)
+            else:
+                return missing
+        if chat_return:
+            # Inline suggestions are not counted as draft text. Preserve the
+            # current selection and let ChatGPT handle exactly one normal Return.
+            from mic_relay import Hotkey
+            keyboard = Hotkey()
+            if not still_target():
+                return missing
+            keyboard.tap("enter")
+            return "已按回车"
         if target in ("chatgpt", "antigravity") and not same(focus, editor):
             current = attr(app, b"AXFocusedUIElement")
             if not same_window() or (current or focus) and not same(current, focus):
