@@ -321,6 +321,10 @@ def lock_skydive_focus(expected=None, activate=True) -> int:
     raise RuntimeError("请先切到 Skydive")
 
 
+class ActivationError(RuntimeError):
+    pass
+
+
 def activate_dictation_app(app: str) -> str:
     if app not in PROFILES:
         raise RuntimeError("未知听写应用")
@@ -345,7 +349,7 @@ def activate_dictation_app(app: str) -> str:
                 if front_bundle_id() == bundle:
                     return bundle
         break
-    raise RuntimeError("无法激活 " + DEFAULT_MIC_TARGETS[PROFILES[app]]["name"])
+    raise ActivationError("无法激活 " + DEFAULT_MIC_TARGETS[PROFILES[app]]["name"])
 
 
 def front_bundle_id() -> str:
@@ -369,6 +373,8 @@ class MicRelay:
         self.log = log
         self._lock = threading.Lock()
         self._session = threading.RLock()
+        self._retiring = False
+        self._activation_errors = ()
         self._audio_ready = threading.Event()
         self._received_bytes = 0
         self._sky_pid = None
@@ -408,9 +414,22 @@ class MicRelay:
                     merged.setdefault(k, {}).update(v)
         return merged
 
+    def retire_if_idle(self) -> bool:
+        # Serialize with begin and end (including restoration of the input device).
+        if not self._session.acquire(blocking=False):
+            return False
+        try:
+            if self._active:
+                return False
+            self._retiring = True
+            return True
+        finally:
+            self._session.release()
+
     def status(self) -> Dict[str, Any]:
         return {
             "active": self._active,
+            "activation_failures": sum(t > time.monotonic() - 60 for t in self._activation_errors),
             "target": self._target_id,
             "packets": self._packets,
             "played_ms": self._played // 32,
@@ -537,6 +556,8 @@ class MicRelay:
 
     def begin(self, peer: str = "127.0.0.1", app: str = "", audio_key: bytes = b"") -> Dict[str, Any]:
         with self._session:
+            if self._retiring:
+                return {"ok": False, "error": "服务恢复中，请稍后再试"}
             if self._active:
                 return {"ok": self._peer == peer, "already": True}
             if not self._ca or not self._hk:
@@ -564,7 +585,13 @@ class MicRelay:
                     self.log(f"[mic] {app} skipped packets={self._packets}")
                     self._close()
                     return {"ok": False, "triggered": False, "error": self.last_error}
-                self._target_id = activate_dictation_app(app) if app else front_bundle_id()
+                try:
+                    self._target_id = activate_dictation_app(app) if app else front_bundle_id()
+                except ActivationError:
+                    self._activation_errors = (*self._activation_errors[-2:], time.monotonic())
+                    raise
+                if app:
+                    self._activation_errors = ()
                 if app == "chatgpt" and self._hk.trusted():
                     from draft_control import focus_chatgpt
                     # Keep dictation available even if the app is still rendering.

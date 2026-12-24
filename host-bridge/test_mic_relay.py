@@ -301,6 +301,27 @@ class WirelessMicTest(unittest.TestCase):
             self.launch.assert_called_with(["/usr/bin/open", "-b", bundle], capture_output=True, timeout=3)
             self.mic.end()
 
+    def test_activation_failures_expire_and_reset(self):
+        with patch("mic_relay.time.monotonic", return_value=10) as now:
+            for count in range(1, 4):
+                self.assertFalse(self.mic.begin(app="skydive")["ok"])
+                self.assertEqual(self.mic.status()["activation_failures"], count)
+            now.return_value = 71
+            self.assertEqual(self.mic.status()["activation_failures"], 0)
+            self.assertFalse(self.mic.begin(app="skydive")["ok"])
+            self.assertTrue(self.mic.begin(app="chatgpt")["ok"])
+            self.assertEqual(self.mic.status()["activation_failures"], 0)
+            self.mic.end()
+
+    def test_recovery_cannot_interrupt_or_replay(self):
+        self.assertTrue(self.mic.begin(app="chatgpt")["ok"])
+        self.assertFalse(self.mic.retire_if_idle())
+        self.mic.end()
+        self.assertTrue(self.mic.retire_if_idle())
+        self.mic._hk.tap.reset_mock()
+        self.assertFalse(self.mic.begin(app="chatgpt")["ok"])
+        self.mic._hk.tap.assert_not_called()
+
     def test_launch_without_focus_never_sends_key(self):
         self.launch.return_value.returncode = 0
         self.assertFalse(self.mic.begin(app="skydive")["ok"])

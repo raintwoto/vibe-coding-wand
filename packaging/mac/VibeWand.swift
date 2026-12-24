@@ -163,7 +163,9 @@ private func runPen(_ action: String) -> (Bool,String) {
     @Published var confirmation = "install"
     @Published var asking = false
     private var bridge: Process?
-    private var started = false
+    private var recovery = BridgeRecovery()
+    private var control: FileHandle?
+    private var quitting = false
     private var loop: Task<Void,Never>?
     func applicationDidFinishLaunching(_ notification: Notification) {
         let errorFile = support.appendingPathComponent("update-error")
@@ -176,10 +178,6 @@ private func runPen(_ action: String) -> (Bool,String) {
         loop = Task {
             while !Task.isCancelled {
                 await refresh()
-                if !started {
-                    started = true
-                    if !service { launchBridge() }
-                }
                 try? await Task.sleep(for:.seconds(3))
             }
         }
@@ -189,6 +187,7 @@ private func runPen(_ action: String) -> (Bool,String) {
         return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) {
+        quitting = true
         loop?.cancel()
         if bridge?.isRunning == true { bridge?.terminate() }
     }
@@ -213,9 +212,25 @@ private func runPen(_ action: String) -> (Bool,String) {
         trusted = mic?["accessibility_trusted"] as? Bool ?? false
         driver = FileManager.default.fileExists(atPath:"/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
         if service { error = mic?["last_error"] as? String ?? "" }
+        guard !quitting, !Task.isCancelled else { return }
+        let action = recovery.check(now: ProcessInfo.processInfo.systemUptime,
+            owned: bridge?.isRunning == true, online: service || mic != nil,
+            idle: mic?["active"] as? Bool == false,
+            blocked: updating || busy || saving || asking || downloading || live,
+            activationFailures: mic?["activation_failures"] as? Int ?? 0)
+        switch action {
+        case .launch: launchBridge()
+        case .recycle:
+            // The child rechecks its session lock before accepting a restart.
+            if bridge?.isRunning == true {
+                try? control?.write(contentsOf: Data([1]))
+            }
+        case .wait: break
+        }
     }
     func launchBridge() {
-        guard !service, bridge?.isRunning != true else { return }
+        guard !quitting, !service, !updating, !busy, !live, bridge?.isRunning != true else { return }
+        recovery.launched(at: ProcessInfo.processInfo.systemUptime)
         let p = Process()
         do {
             try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -230,14 +245,23 @@ private func runPen(_ action: String) -> (Bool,String) {
             env["PYTHONPATH"] = nil
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONNOUSERSITE"] = "1"
+            env["VIBEWAND_OWNER_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+            let channel = Pipe()
+            _ = fcntl(channel.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            p.standardInput = channel
             p.environment = env
             p.currentDirectoryURL = support
             p.executableURL = resources.appendingPathComponent("runtime/bin/WandBridge")
             p.arguments = ["-B","-s","-u",resources.appendingPathComponent("start.py").path,"--with-sogou-revival"]
-            p.terminationHandler = { [weak self] _ in
-                DispatchQueue.main.async { self?.error = "服务已停止，请重试或查看日志。" }
+            p.terminationHandler = { [weak self] finished in
+                DispatchQueue.main.async {
+                    guard let self, self.bridge === finished, !self.quitting else { return }
+                    self.control = nil
+                    self.error = "服务已停止，等待自动恢复。"
+                }
             }
             try p.run()
+            control = channel.fileHandleForWriting
             bridge = p
             error = ""
         } catch { self.error = error.localizedDescription }

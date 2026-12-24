@@ -450,6 +450,24 @@ class HostBridgeService:
             },
         }
 
+    async def _watch_mac_owner(self, owner: int) -> None:
+        # A private pipe from the desktop app, never a network restart command.
+        import select
+        while True:
+            await asyncio.sleep(1)
+            orphan = os.getppid() != owner
+            if not orphan:
+                if not select.select([0], [], [], 0)[0]:
+                    continue
+                orphan = not os.read(0, 1)
+            if self.mic is not None and not self.mic.retire_if_idle():
+                # A one-shot request during dictation is discarded. If orphaned,
+                # the owner check will run again once recording has finished.
+                continue
+            print("[bridge] retiring:", "owner exited" if orphan else "health check", flush=True)
+            self._uvicorn_server.should_exit = True
+            return
+
     async def start(self) -> None:
         await self.gateway.start(
             tcp_port=self.tcp_port_override,
@@ -467,6 +485,10 @@ class HostBridgeService:
             except Exception as exc:
                 self.log_event(f"[mic] Wireless mic relay failed to start: {exc}")
                 self.mic = None
+
+        owner = os.environ.get("VIBEWAND_OWNER_PID", "")
+        if sys.platform == "darwin" and owner.isdecimal() and int(owner) > 1:
+            self._owner_task = asyncio.create_task(self._watch_mac_owner(int(owner)))
 
         # Background warmup of ASR so server port binds immediately
         asyncio.create_task(self._warmup_asr_bg())
@@ -490,6 +512,7 @@ class HostBridgeService:
         if getattr(self, "mic", None):
             await asyncio.to_thread(self.mic.end)
         for t in (
+            getattr(self, "_owner_task", None),
             self._adb_task,
             self._quota_poll_task,
             self._queued_watch_task,
