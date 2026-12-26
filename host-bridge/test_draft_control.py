@@ -203,6 +203,21 @@ class ChatReturn(unittest.IsolatedAsyncioTestCase):
             await press()
             hk.return_value.tap.assert_called_once_with("enter")
 
+    def test_opaque_chat_return_requires_same_window_and_opt_in(self):
+        with patch("mic_relay.Hotkey") as keyboard, patch("draft_control._front_window") as front, \
+             patch("draft_control.subprocess.check_output") as opt:
+            press = lambda: draft_control._opaque_chat_return(123, (123,77), lambda: True)
+            opt.return_value = "0"
+            self.assertFalse(press())
+            opt.return_value = "1"
+            for front.return_value in [None, (456,77), (123,78)]:
+                self.assertFalse(press())
+            front.return_value = (123,77)
+            self.assertFalse(draft_control._opaque_chat_return(123,(123,77),lambda:False))
+            keyboard.return_value.tap.assert_not_called()
+            self.assertTrue(press())
+            keyboard.return_value.tap.assert_called_once_with("enter")
+
     def test_preview_to_composer(self):
         # Fake CoreFoundation references and AX focus, with no real keyboard events.
         from ctypes import c_void_p, c_long, memmove
@@ -236,6 +251,10 @@ class ChatReturn(unittest.IsolatedAsyncioTestCase):
                     return 0
             return -1
         def write(node,key,value):
+            if node == 1 and key in (ref(b"AXManualAccessibility"),ref(b"AXEnhancedUserInterface")):
+                attrs[1][b"AXFocusedUIElement"]=4
+                attrs[2][b"AXChildren"]=10
+                return 0
             self.assertEqual((node,key,value),(4,ref(b"AXFocused"),99))
             attrs[1][b"AXFocusedUIElement"]=4
             return 0
@@ -249,6 +268,7 @@ class ChatReturn(unittest.IsolatedAsyncioTestCase):
         with patch.object(draft_control.c,"CDLL",return_value=lib), \
              patch.object(draft_control.c,"c_void_p",ptr), \
              patch.object(draft_control,"_front_pid",return_value=123), \
+             patch.object(draft_control, "_front_window", return_value=(123,77)), \
              patch("mic_relay.Hotkey") as keyboard, \
              patch.object(draft_control,"_click_chat_editor",side_effect=lambda *args: not write(4,ref(b"AXFocused"),99)) as click:
             self.assertEqual(draft_control.chatgpt_return(),"已按回车")
@@ -268,6 +288,18 @@ class ChatReturn(unittest.IsolatedAsyncioTestCase):
             attrs[3][b"AXRole"]=ref(b"AXGroup")
             self.assertEqual(draft_control.chatgpt_return(),"已按回车")
             self.assertEqual([a.args for a in keyboard.return_value.tap.call_args_list],[("enter",)]*3)
+            del attrs[1][b"AXFocusedUIElement"]
+            del attrs[2][b"AXChildren"]
+            self.assertEqual(draft_control.chatgpt_return(),"已按回车")
+            self.assertEqual(keyboard.return_value.tap.call_count,4)
+            del attrs[1][b"AXFocusedUIElement"]
+            del attrs[2][b"AXChildren"]
+            def switched(*args):
+                attrs[1][b"AXFocusedWindow"]=9
+                return 0
+            lib.AXUIElementSetAttributeValue.side_effect=switched
+            self.assertEqual(draft_control.chatgpt_return(),"请点选草稿输入框")
+            self.assertEqual(keyboard.return_value.tap.call_count,4)
             lib.CGEventPostToPid.assert_not_called()
 
     def test_click_requires_editor_hit_twice(self):

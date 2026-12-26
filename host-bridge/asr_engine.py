@@ -171,6 +171,9 @@ class ASREngine:
         return None, None
 
     def warmup(self) -> str:
+        if os.environ.get("VIBEWAND_NATIVE_DICTATION_ONLY") == "1":
+            self.active_backend = "app_dictation"
+            return self.active_backend
         """Preload preferred local ASR model so first PTT press has sub-second latency."""
         pref = str(self.config.get("asr_engine", "auto")).lower()
         with self._lock:
@@ -223,6 +226,9 @@ class ASREngine:
 
     def transcribe_sync(self, wav_bytes: bytes) -> Dict[str, Any]:
         """Synchronous transcription (run inside asyncio.to_thread)."""
+        if os.environ.get("VIBEWAND_NATIVE_DICTATION_ONLY") == "1":
+            return {"ok": False, "text": "", "reason": "精简版请使用应用自带听写",
+                    "backend": "app_dictation"}
         t0 = time.perf_counter()
         samples, duration_s, rms = decode_wav_to_float32_16k(
             wav_bytes,

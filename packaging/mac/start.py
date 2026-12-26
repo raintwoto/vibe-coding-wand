@@ -19,10 +19,11 @@ if not cfg.exists():
     }
     cfg.write_text(json.dumps(defaults, indent=2))
 import config
+os.environ["VIBEWAND_NATIVE_DICTATION_ONLY"] = "1"
 # Paths can change when the user moves the .app.
 config.DEFAULT_CONFIG['adb_path'] = str(root / 'Pen' / 'adb')
 if '--self-test' in sys.argv:
-    import main, server, sounddevice, soundfile, ssl, numpy, draft_control, sherpa_onnx
+    import main, server, sounddevice, soundfile, ssl, numpy, draft_control
     c = config.ConfigManager()
     import pairing
     assert pairing.load() is None

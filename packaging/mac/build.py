@@ -1,6 +1,6 @@
 from pathlib import Path
 import json, shutil, hashlib, os, plistlib, sys, tempfile
-from runtime import run, build
+from runtime import run, build, OMIT
 
 out=Path('dist')
 app=out/'VibeWand.app'
@@ -10,7 +10,8 @@ bin=contents/'MacOS'
 pen=res/'Pen'
 payload=pen/'payload'
 bin.mkdir(parents=True, exist_ok=True)
-if '--runtime' in sys.argv or not (res/'runtime/bin/WandBridge').exists():
+site=res/'runtime/lib/python3.12/site-packages'
+if '--runtime' in sys.argv or not (res/'runtime/bin/WandBridge').exists() or any((site/name).exists() for name in OMIT):
     build(res)
 unused = res/'runtime/lib/python3.12/config-3.12-darwin'
 if unused.exists(): shutil.rmtree(unused)
@@ -40,9 +41,8 @@ for src in Path('host-bridge').glob('*.py'):
     if not src.name.startswith(('test_', 'self_test','mac_bridge')):
         copy(src,res/src)
 tree(Path('host-bridge/static'),res/'host-bridge/static')
-for name in ['tokens.txt','model.int8.onnx','LICENSE','README.md']:
-    src=Path('host-bridge/models/sensevoice')/name
-    copy(src,res/src)
+legacy_model=res/'host-bridge/models/sensevoice'
+if legacy_model.exists(): shutil.rmtree(legacy_model)
 for name in ['generate_certs.py','sogou_revival_server.py']:
     src=Path('sogou-revival')/name
     copy(src,res/src)
@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run([res/'runtime/bin/WandBridge','-B','-s',res/'start.py','--self-test'],env=env,check=True)
 if '--prepare' in sys.argv: sys.exit()
 meta=dict(CFBundleIdentifier='local.vibewand.desktop', CFBundleName='VibeWand',CFBundleDisplayName='VibeWand',
-    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.10',CFBundleVersion='38',
+    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.11',CFBundleVersion='41',
     LSMinimumSystemVersion='14.0',CFBundleIconFile='Wand', NSHighResolutionCapable=True,
     NSMicrophoneUsageDescription='连接词典笔无线麦克风并转发听写音频。', NSLocalNetworkUsageDescription='发现并连接同一 Wi-Fi 上的 TR205 词典笔。',
     NSAppleEventsUsageDescription='响应笔的按键以控制前台听写应用。')

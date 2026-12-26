@@ -33,7 +33,11 @@ def _front_pid(bundle):
 
 def antigravity_window():
     """Return the front Antigravity PID and window number without reading window titles."""
-    pid = _front_pid("com.google.antigravity")
+    return _front_window("com.google.antigravity")
+
+
+def _front_window(bundle):
+    pid = _front_pid(bundle)
     if not pid:
         return None
     cg = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
@@ -179,6 +183,25 @@ def _click_chat_editor(ax, editor, attr, own, same, valid):
             move = own(ax.CGEventCreateMouseEvent(None, 5, origin, 0))
             if move:
                 ax.CGEventPost(0, move)
+    return True
+
+
+def _opaque_chat_return(pid, initial, validate):
+    from mic_relay import Hotkey, PROFILES
+    if not initial or initial[0] != pid:
+        return False
+    try:
+        opt = subprocess.check_output(["/usr/bin/defaults", "read", "local.vibewand.desktop",
+                                       "ChatGPTWindowReturn"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if opt.strip() != "1":
+        return False
+    keyboard = Hotkey()
+    if _front_window(PROFILES["chatgpt"]) != initial or not validate():
+        return False
+    keyboard.tap("enter")
     return True
 
 
@@ -342,9 +365,45 @@ def draft_status(*, clear=False, target="chatgpt", send=False, focus_only=False,
                         and not same(attr(window, b"AXModal"), ptr.in_dll(cf, "kCFBooleanTrue"))
                         and not same(attr(window, b"AXSubrole"), string(b"AXDialog")))
 
-        if chat_return and not unobstructed():
+        # After a login or app restart Electron can expose a window with
+        # neither an editor nor a focused role. Request the accessibility
+        # tree on the verified app and retry only discovery, never Return.
+        if chat_return and window and not unobstructed():
             return missing
         editor = find_editor(focus)
+        if target == "chatgpt" and app and not editor and (not window or not role(focus)
+                or role(focus) in ("AXWindow", "AXWebArea", "AXGroup", "AXApplication")):
+            original = window
+            initial = _front_window(PROFILES[target]) if chat_return and not role(focus) else None
+            enabled = ptr.in_dll(cf, "kCFBooleanTrue")
+            ax.AXUIElementSetAttributeValue(app, string(b"AXManualAccessibility"), enabled)
+            if not role(focus):
+                ax.AXUIElementSetAttributeValue(app, string(b"AXEnhancedUserInterface"), enabled)
+            for delay in (.05, .10, .18):
+                time.sleep(delay)
+                if not same(attr(app, b"AXFrontmost"), enabled):
+                    return missing
+                window = attr(app, b"AXFocusedWindow")
+                if not window:
+                    continue
+                if original and not same(window, original) or not unobstructed():
+                    return missing
+                original = window
+                focus = attr(app, b"AXFocusedUIElement")
+                editor = find_editor(focus)
+                if editor or role(focus) in ("AXTextField", "AXSearchField", "AXComboBox",
+                                             "AXMenuItem", "AXSheet", "AXDialog"):
+                    break
+            if not editor and initial and not role(focus):
+                def opaque():
+                    current = attr(app, b"AXFocusedWindow")
+                    return (same(attr(app, b"AXFrontmost"), enabled)
+                            and ((not current and not original) or
+                                 (same(current, original) and same(current, window) and unobstructed()))
+                            and not role(attr(app, b"AXFocusedUIElement")))
+                if _opaque_chat_return(pid, initial, opaque):
+                    print("[chat-return] same-window Return", flush=True)
+                    return "已按回车"
         if not editor:
             if chat_return:
                 print("[chat-return] no editor, role=" + role(focus), flush=True)

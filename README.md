@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.10</strong></a>　·　
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.11/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.11</strong></a>　·　
   <a href="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"><strong>下载 BlackHole 2ch</strong></a>　·　
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.10">版本说明</a>
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.11">版本说明</a>
 </p>
 
 <p align="center">
@@ -24,7 +24,9 @@
 
 **只需先下载 Mac 安装包。** 打开应用后，点击「安装 BlackHole ↓」即可直接下载官方 2ch 驱动。应用也内置了 USB 刷笔工具。
 
-**从 1.3.7 至 1.3.9 升级**　点击 Mac 主窗口或菜单栏的「检查更新」即可。无需重刷笔或重新绑定。
+**1.3.11 精简版**　通过 BlackHole 使用 ChatGPT、Gemini、Antigravity 和 Skydive 自带的听写。保留 USB 刷写、配对和后台恢复，移除独立离线转写模型及相关依赖。
+
+**从 1.3.7 至 1.3.10 升级**　点击 Mac 主窗口或菜单栏的「检查更新」即可。无需重刷笔或重新绑定。
 
 **从 1.3.6 及更早的公开版升级**　先安装新版 Mac 应用，再用 USB 连接词典笔，点击「检查 USB」→「绑定或更新」即可获得应用锁定、大字设置和新版密码键盘。
 
@@ -34,11 +36,11 @@
 
 | 下载 | 用途 |
 | --- | --- |
-| [**VibeWand 1.3.10** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
+| [**VibeWand 1.3.11** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.11/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
 | [**BlackHole 2ch 0.7.1** · 官方 PKG 直链](https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg) | 把笔的声音送入 Mac 听写应用。已安装 2ch 版可跳过 |
-| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
+| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.11/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
 
-[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.10/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
+[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.11/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
 
 > [!IMPORTANT]
 > VibeWand 采用本地签名，未经 Apple 公证。macOS 可能拦截首次打开，请先核对下载来源和校验值。刷写仅适用于已开启 ADB 的搜狗 S10（TR205），期间请保持供电。
@@ -119,8 +121,7 @@ Antigravity 优先打开独立版，无法启动时尝试使用 Gemini 窗口。
 构建在 Apple 芯片 Mac 上进行。需要 Xcode 命令行工具、python.org 的 Python 3.12 Framework、Rust 和 rustup。准备好以下目录后运行打包脚本。
 
 - 将 macOS Android SDK Platform Tools 解压到 `tools/platform-tools/`，包括 `adb` 和 `NOTICE.txt`。
-- 将 [SenseVoice 模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2) 解压到 `host-bridge/models/sensevoice/`，使该目录直接包含 `model.int8.onnx`、`tokens.txt`、`LICENSE` 和 `README.md`。
-- 在项目根目录建立专用虚拟环境。打包程序会复制该环境的 Python 依赖，请勿混入个人配置。
+- 在项目根目录建立专用虚拟环境。精简版使用目标应用的听写，不打包离线转写模型。打包程序会复制该环境所需的 Python 依赖，请勿混入个人配置。
 
 ```sh
 python3.12 -m venv .venv
