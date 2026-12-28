@@ -470,36 +470,39 @@ class MicRelay:
                 data, addr = self._sock.recvfrom(4096)
             except OSError:
                 return
-            if len(data) < 42 or data[:4] != MAGIC or not self._active:
-                continue
-            seq = struct.unpack_from("<I", data, 4)[0]
-            pcm = data[8:-32]
-            if len(pcm) & 1:
-                pcm = pcm[:-1]
-            with self._lock:
-                if not self._active or addr[0] != self._peer or not pcm:
-                    continue
-                if not self._audio_key or not hmac.compare_digest(
-                    data[-32:], hmac.digest(self._audio_key, data[:-32], "sha256")
-                ):
-                    continue
-                if len(self._buf) > SRC_RATE * 2 * 5:
-                    continue
-                self._last_rx = time.monotonic()
-                self._peak = max(self._peak, int(np.abs(np.frombuffer(pcm, "<i2").astype(np.int32)).max()))
-                if self._last_seq is not None and seq <= self._last_seq:
-                    continue
-                if self._last_seq is not None and seq != self._last_seq + 1:
-                    gap = (seq - self._last_seq - 1) & 0xFFFFFFFF
-                    if 0 < gap < 25:  # fill short losses with silence to keep timing
-                        self._buf.extend(b"\x00" * len(pcm) * gap)
-                self._last_seq = seq
-                self._buf.extend(pcm)
-                self._packets += 1
-                # Count real, authenticated PCM only, not inserted gap padding.
-                self._received_bytes += len(pcm)
-                if self._received_bytes >= MIN_TOGGLE_AUDIO_BYTES and not self._audio_ready.is_set():
-                    self._audio_ready.set()
+            self.feed_packet(data, addr[0])
+
+    def feed_packet(self, data, peer):
+        if len(data) < 42 or data[:4] != MAGIC or not self._active:
+            return
+        seq = struct.unpack_from("<I", data, 4)[0]
+        pcm = data[8:-32]
+        if len(pcm) & 1:
+            pcm = pcm[:-1]
+        with self._lock:
+            if not self._active or peer != self._peer or not pcm:
+                return
+            if not self._audio_key or not hmac.compare_digest(
+                data[-32:], hmac.digest(self._audio_key, data[:-32], "sha256")
+            ):
+                return
+            if len(self._buf) > SRC_RATE * 2 * 5:
+                return
+            self._last_rx = time.monotonic()
+            self._peak = max(self._peak, int(np.abs(np.frombuffer(pcm, "<i2").astype(np.int32)).max()))
+            if self._last_seq is not None and seq <= self._last_seq:
+                return
+            if self._last_seq is not None and seq != self._last_seq + 1:
+                gap = (seq - self._last_seq - 1) & 0xFFFFFFFF
+                if 0 < gap < 25:  # fill short losses with silence to keep timing
+                    self._buf.extend(b"\x00" * len(pcm) * gap)
+            self._last_seq = seq
+            self._buf.extend(pcm)
+            self._packets += 1
+            # Count real, authenticated PCM only, not inserted gap padding.
+            self._received_bytes += len(pcm)
+            if self._received_bytes >= MIN_TOGGLE_AUDIO_BYTES and not self._audio_ready.is_set():
+                self._audio_ready.set()
 
     def _callback(self, outdata, frames, _time_info, _status) -> None:
         ratio = self._out_rate // SRC_RATE

@@ -198,6 +198,8 @@ class HostBridgeService:
             on_log=self.log_event,
         )
 
+        self.gateway.mic_busy = lambda: bool(getattr(self,"mic",None) and self.mic.status()["active"])
+
         # Initialize HUD state from shared ~/.gemini/vibewand_quota.json if present
         q_init = read_quota_file()
         init_pct = int(
@@ -1638,6 +1640,23 @@ class HostBridgeService:
             return
 
         msg_type = str(msg.get("type", "")).strip()
+
+        if msg_type in ("connection_mode", "hello"):
+            policy = msg.get("connection_mode" if msg_type == "hello" else "mode")
+            if policy in ("auto","wifi","bt"):
+                sess.policy = policy
+            if msg_type == "connection_mode":
+                return
+        if msg_type == "mic_pcm":
+            data = msg.get("data")
+            if (sess.transport == "bt" and sess.session_key and sess is self.gateway.primary_session()
+                    and isinstance(data,str) and len(data)<=1024 and getattr(self,"mic",None)):
+                try:
+                    packet = base64.b64decode(data, validate=True)
+                except ValueError:
+                    return
+                self.mic.feed_packet(packet, sess.peer.rsplit(":",1)[0])
+            return
 
         if msg_type == "pen_label_saved":
             future = sess.label_result

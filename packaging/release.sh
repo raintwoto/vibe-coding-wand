@@ -6,7 +6,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(rustc --print sysroot)/
 for project in pen-daemon pen-mouse; do
     (cd "$project" && cargo test --offline && cargo build --offline --release --target aarch64-unknown-linux-musl)
 done
-(cd host-bridge && ../.venv/bin/python -m unittest test_mic_relay test_draft_control test_pen_label test_pairing)
+(cd host-bridge && ../.venv/bin/python -m unittest test_mic_relay test_draft_control test_pen_label test_pairing test_mac_spp)
 recovery_test=$(mktemp -d)
 swiftc -parse-as-library packaging/mac/BridgeRecovery.swift packaging/tests/BridgeRecoveryTests.swift -o "$recovery_test/check"
 "$recovery_test/check"

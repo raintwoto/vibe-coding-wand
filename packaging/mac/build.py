@@ -56,8 +56,9 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run([res/'runtime/bin/WandBridge','-B','-s',res/'start.py','--self-test'],env=env,check=True)
 if '--prepare' in sys.argv: sys.exit()
 meta=dict(CFBundleIdentifier='local.vibewand.desktop', CFBundleName='VibeWand',CFBundleDisplayName='VibeWand',
-    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.11',CFBundleVersion='41',
+    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.12',CFBundleVersion='43',
     LSMinimumSystemVersion='14.0',CFBundleIconFile='Wand', NSHighResolutionCapable=True,
+    NSBluetoothAlwaysUsageDescription='通过蓝牙连接已绑定的词典笔，接收按键和语音。',
     NSMicrophoneUsageDescription='连接词典笔无线麦克风并转发听写音频。', NSLocalNetworkUsageDescription='发现并连接同一 Wi-Fi 上的 TR205 词典笔。',
     NSAppleEventsUsageDescription='响应笔的按键以控制前台听写应用。')
 (contents/'Info.plist').write_bytes(plistlib.dumps(meta))
@@ -74,6 +75,8 @@ with tempfile.TemporaryDirectory() as td:
         return tag.encode()+struct.pack(">I",len(data)+8)+data
     entries = [('icp4','16x16'),('icp5','32x32'),('icp6','32x32@2x'),('ic07','128x128'),('ic08','256x256'),('ic09','512x512'),('ic10','512x512@2x')]
     (res/'Wand.icns').write_bytes(chunk('icns',b''.join(chunk(tag,(icons/('icon_'+name+'.png')).read_bytes()) for tag,name in entries)))
+run('clang','-arch','arm64','-mmacosx-version-min=14.0','-fobjc-arc','-framework','Foundation','-framework','IOBluetooth','packaging/mac/BluetoothPipe.m','-o',bin/'BluetoothPipe')
+run('codesign','--force','--sign','-',bin/'BluetoothPipe')
 run('swiftc','-parse-as-library','-target','arm64-apple-macosx14.0','-O','-module-cache-path','/tmp/vibe-swift-cache','packaging/mac/VibeWand.swift','packaging/mac/BridgeRecovery.swift','packaging/mac/BlackHoleInstaller.swift','-o',bin/'VibeWand')
 run('codesign','--force','--sign','-',app)
 run('codesign','--verify','--strict',app)

@@ -15,6 +15,22 @@ use crate::codec::{compute_rms_level, wrap_wav_s16le_16k};
 const MAX_PCM_BYTES: usize = 60 * 32_000; // 60s max safety cap (~1.92 MB)
 const MIN_PCM_BYTES: usize = 5_120;       // 160ms min valid utterance
 
+pub enum MicLink {
+    Wifi(UdpSocket),
+    Bluetooth(crate::transport::HostBridge, u64),
+}
+impl MicLink {
+    fn send(&self, packet:&[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Wifi(socket)=>socket.send(packet).map(|_|()),
+            Self::Bluetooth(bridge,id)=>{
+                let line=format!(r#"{{"type":"mic_pcm","data":"{}"}}"#,crate::codec::base64_encode(packet));
+                if bridge.send_for(*id,&line) {Ok(())} else {Err(std::io::ErrorKind::NotConnected.into())}
+            }
+        }
+    }
+}
+
 pub struct PttRecorder {
     child: Child,
     reader_handle: Option<JoinHandle<Vec<u8>>>,
@@ -25,7 +41,7 @@ impl PttRecorder {
     pub fn start(
         recording_active: Arc<AtomicBool>,
         rms_tx: Sender<(f32, u64)>,
-        mic_sock: Option<(UdpSocket, crate::pairing::Key)>,
+        mic_sock: Option<(MicLink, crate::pairing::Key)>,
     ) -> Result<Self, String> {
         let child = Command::new("arecord")
             .args([
@@ -54,7 +70,7 @@ impl PttRecorder {
         mut child: Child,
         recording_active: Arc<AtomicBool>,
         rms_tx: Sender<(f32, u64)>,
-        mic_sock: Option<(UdpSocket, crate::pairing::Key)>,
+        mic_sock: Option<(MicLink, crate::pairing::Key)>,
     ) -> Result<Self, String> {
         let mut stdout = child
             .stdout
@@ -85,6 +101,7 @@ impl PttRecorder {
                             mic_pkt.extend_from_slice(&read_buf[..n]);
                             mic_pkt.extend(crate::pairing::tag(key, &[&mic_pkt]));
                             if let Err(err) = sock.send(&mic_pkt) {
+                                if matches!(sock, MicLink::Bluetooth(..)) { break; }
                                 if mic_seq % 50 == 0 {
                                     eprintln!("[mic] UDP send failed: {err}");
                                 }
@@ -172,7 +189,7 @@ mod tests {
             .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let (rms, ticks) = std::sync::mpsc::channel();
         let mut rec = PttRecorder::start_reader(child, Arc::new(AtomicBool::new(true)),
-            rms, Some((tx, [7;32]))).unwrap();
+            rms, Some((MicLink::Wifi(tx), [7;32]))).unwrap();
         let pcm = rec.reader_handle.take().unwrap().join().unwrap();
         assert!(rec.child.wait().unwrap().success());
         assert!(pcm.is_empty());

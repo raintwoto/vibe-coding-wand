@@ -2,6 +2,16 @@
 //! Strictly implements the shared line-delimited JSON protocol with `host-bridge`.
 
 use std::fs;
+use std::os::fd::AsRawFd;
+const POLICY: &str = "/userdata/vibewand/.connection-mode";
+pub fn policy() -> String {
+    match fs::read_to_string(POLICY).unwrap_or_default().trim() {
+        "bt" => "bt", "wifi" => "wifi", _ => "auto"
+    }.into()
+}
+trait LinkWriter: Write + Send + AsRawFd {}
+impl<T:Write + Send + AsRawFd> LinkWriter for T {}
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,17 +38,19 @@ pub enum TransportEvent {
         session_id: u64,
     },
     HostMessage {
+        session_id: u64,
         line: String,
     },
 }
 
 struct ActiveWriter {
+    mic: bool,
     session_key: Key,
     local_ip: Option<IpAddr>,
     session_id: u64,
     transport: String,
     peer: String,
-    writer: Box<dyn Write + Send>,
+    writer: Box<dyn LinkWriter>,
 }
 
 #[derive(Clone)]
@@ -63,6 +75,22 @@ impl HostBridge {
 
     /// Send a single NDJSON object line to the connected host (if any).
     pub fn send_json_line(&self, json_no_newline: &str) -> bool {
+        self.send_for(0, json_no_newline)
+    }
+
+    pub fn set_policy(&self, mode: &str) -> bool {
+        if !matches!(mode,"auto"|"bt"|"wifi") {return false}
+        let Ok(guard)=self.active.lock() else {return false};
+        if guard.as_ref().is_some_and(|a| a.mic) || fs::write(POLICY, mode).is_err() {return false}
+        if let Some(a)=guard.as_ref() {
+            if mode!="auto" && a.transport!=mode {
+                unsafe {libc::shutdown(a.writer.as_raw_fd(),libc::SHUT_RDWR);}
+            }
+        }
+        true
+    }
+
+    pub fn send_for(&self, id:u64, json_no_newline:&str)->bool {
         let mut line = String::with_capacity(json_no_newline.len() + 1);
         line.push_str(json_no_newline);
         line.push('\n');
@@ -72,6 +100,9 @@ impl HostBridge {
             Err(_) => return false,
         };
         if let Some(active) = guard.as_mut() {
+            if id!=0 && id!=active.session_id {return false}
+            if json_no_newline.contains(r#""type":"mic_start""#) {active.mic=true;}
+            if json_no_newline.contains(r#""type":"mic_end""#) {active.mic=false;}
             if active.writer.write_all(line.as_bytes()).is_ok() && active.writer.flush().is_ok() {
                 return true;
             }
@@ -140,13 +171,19 @@ impl HostBridge {
         session_key: Key,
         local_ip: Option<IpAddr>,
         reader: Box<dyn Read + Send>,
-        writer: Box<dyn Write + Send>,
+        writer: Box<dyn LinkWriter>,
         ev_tx: &Sender<TransportEvent>,
     ) -> u64 {
         let sid = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.active.lock() {
-            if guard.is_some() { return 0; }
+            let mode=policy();
+            if mode!="auto" && mode!=transport {return 0}
+            if let Some(old)=guard.as_ref() {
+                if transport!="bt" || old.transport!="wifi" || old.mic {return 0}
+                unsafe {libc::shutdown(old.writer.as_raw_fd(),libc::SHUT_RDWR);}
+            }
             *guard = Some(ActiveWriter {
+                mic:false,
                 session_key,
                 local_ip,
                 session_id: sid,
@@ -179,6 +216,7 @@ impl HostBridge {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             let _ = tx.send(TransportEvent::HostMessage {
+                                session_id: sid,
                                 line: trimmed.to_string(),
                             });
                         }
@@ -269,6 +307,7 @@ fn tcp_connector_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
             continue;
         }
 
+        if policy()=="bt" {thread::sleep(Duration::from_millis(500));continue;}
         // Priority 1: USB adb reverse (127.0.0.1:8766)
         if let Some((stream, session_key)) = try_tcp_connect(usb_addr, Duration::from_millis(300)) {
             if let Ok(writer) = stream.try_clone() {
@@ -422,7 +461,7 @@ fn bt_rfcomm_server_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
             eprintln!("[bt] Accepted RFCOMM connection from {}", mac_str);
 
             let mut reader_file = unsafe { fs::File::from_raw_fd(client_fd) };
-            if bridge.is_connected() { continue; }
+            if policy()=="wifi" || bridge.active.lock().map(|g|g.as_ref().is_some_and(|a| a.transport!="wifi" || a.mic)).unwrap_or(true) {continue;}
             let Some(key) = pairing::load() else { continue; };
             let timeout = |seconds: i64| {
                 let tv = [seconds, 0i64];
@@ -433,7 +472,9 @@ fn bt_rfcomm_server_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
             };
             if !timeout(2) { continue; }
             let Ok(session_key) = pairing::authenticate(&key, &mut reader_file) else { continue; };
-            if !timeout(0) { continue; }
+            // A silent link must release the pen back to Wi-Fi.
+            let tv=[16i64,0i64];
+            if unsafe {setsockopt(client_fd,SOL_SOCKET,20,tv.as_ptr().cast(),std::mem::size_of_val(&tv) as u32)}!=0 {continue;}
             match reader_file.try_clone() {
                 Ok(writer_file) => {
                     bridge.attach_session(
@@ -461,6 +502,39 @@ fn bt_rfcomm_server_loop(bridge: HostBridge, ev_tx: Sender<TransportEvent>) {
 #[cfg(test)]
 mod mic_tests {
     use super::*;
+
+    #[test]
+    fn idle_takeover_and_disconnect_restore_wifi() {
+        use std::os::unix::net::UnixStream;
+        let bridge=HostBridge::new();
+        let (tx,rx)=std::sync::mpsc::channel();
+        let attach=|kind:&str| {
+            let (link,peer)=UnixStream::pair().unwrap();
+            let id=bridge.attach_session(kind,"local",[7;32],None,
+                Box::new(link.try_clone().unwrap()),Box::new(link),&tx);
+            (id,peer)
+        };
+        let (wifi,_old)=attach("wifi");
+        assert_ne!(wifi,0);
+        assert!(bridge.send_for(wifi,r#"{"type":"mic_start"}"#));
+        assert_eq!(attach("bt").0,0);
+        assert!(bridge.send_for(wifi,r#"{"type":"mic_end"}"#));
+        let (bt,mut peer)=attach("bt");
+        assert_ne!(bt,0);
+        assert!(!bridge.send_for(wifi,"stale"));
+        assert_eq!(attach("wifi").0,0);
+        assert!(bridge.send_json_line("return"));
+        let mut msg=[0;7];
+        peer.read_exact(&mut msg).unwrap();
+        assert_eq!(&msg,b"return\n");
+        drop(peer);
+        loop {
+            if matches!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                        TransportEvent::Disconnected{session_id} if session_id==bt) {break}
+        }
+        assert!(!bridge.is_connected());
+        assert_ne!(attach("wifi").0,0);
+    }
 
     #[test]
     fn mic_uses_active_control_source_only() {

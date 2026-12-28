@@ -317,12 +317,12 @@ struct Panel: View {
                     Text(model.live ? "正在听写" : model.online ? "词典笔已连接" : "等待词典笔").font(.system(size:24,weight:.semibold))
                     if model.online {
                         HStack(spacing:14) {
-                            Label(model.transport == "wifi" ? "Wi-Fi" : model.transport.uppercased(),systemImage:"wifi")
+                            Label(model.transport == "bt" ? "蓝牙" : model.transport == "wifi" ? "Wi-Fi" : model.transport.uppercased(),systemImage:model.transport == "bt" ? "antenna.radiowaves.left.and.right" : "wifi")
                             if model.battery >= 0 {
                                 Label("\(model.battery)%",systemImage:model.battery < 20 ? "battery.25" : "battery.75").foregroundStyle(model.battery < 20 ? peach : mint)
                             }
                         }.font(.system(size:14,weight:.medium,design:.rounded))
-                    } else { Text(model.pairedPen.isEmpty ? "请通过 USB 绑定这支笔。" : "请让笔和 Mac 连接同一 Wi-Fi。").foregroundStyle(.secondary) }
+                    } else { Text(model.pairedPen.isEmpty ? "请通过 USB 绑定这支笔。" : "请唤醒笔，检查蓝牙配对或连接同一 Wi-Fi。").foregroundStyle(.secondary) }
                 }
                 Spacer()
             }.padding(18).background(LinearGradient(colors:[Color(red:0.14,green:0.19,blue:0.28),Color(red:0.12,green:0.13,blue:0.19)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:18))

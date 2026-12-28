@@ -81,6 +81,7 @@ class PenSession:
     battery: int = 100
     mode: str = "code_input"
     bt_mac: str = ""
+    policy: str = ""
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     pen_label: Optional[str] = None
@@ -144,6 +145,8 @@ class WandTransportGateway:
         self._running = False
 
         # Bluetooth RFCOMM background worker state
+        self._mac_task = None
+        self.mic_busy = lambda: False
         self._bt_thread: Optional[threading.Thread] = None
         self._bt_stop_evt = threading.Event()
         self._bt_wake_evt = threading.Event()
@@ -402,6 +405,12 @@ class WandTransportGateway:
         except Exception as exc:
             self._log(f"UDP discovery bind warning ({u_host}:{u_port}): {exc}")
 
+        if sys.platform == "darwin":
+            if self.config.get("bt_enabled", True):
+                from mac_spp import reconnect
+                self._mac_task = asyncio.create_task(reconnect(self))
+            return
+
         # 3. Start Windows Native Bluetooth RFCOMM Reconnector Thread
         self._bt_stop_evt.clear()
         self._bt_wake_evt.clear()
@@ -414,6 +423,10 @@ class WandTransportGateway:
 
     async def stop(self) -> None:
         self._running = False
+        if self._mac_task:
+            self._mac_task.cancel()
+            await asyncio.gather(self._mac_task, return_exceptions=True)
+            self._mac_task = None
         self._bt_stop_evt.set()
         self._bt_wake_evt.set()
 
@@ -478,6 +491,9 @@ class WandTransportGateway:
             writer.close()
             return
 
+        if self.get_bt_session():
+            writer.close()
+            return
         # Infer default transport from peer IP (127.0.0.1 == USB adb reverse!)
         inferred_transport = "usb" if peer_ip in ("127.0.0.1", "::1") else "wifi"
         session_id = f"tcp-{uuid.uuid4().hex[:8]}"

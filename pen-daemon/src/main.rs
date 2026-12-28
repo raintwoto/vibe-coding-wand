@@ -513,6 +513,7 @@ struct DaemonState {
     power_woke_screen: bool,
     mouse_enabled: bool,
     app_locked: bool,
+    connection_mode: String,
     dictation_app: String,
     power_long_fired: bool,
     power_hold_stage: u8,
@@ -582,6 +583,7 @@ impl DaemonState {
             power_woke_screen: false,
             mouse_enabled: false,
             app_locked: false,
+            connection_mode: transport::policy(),
             dictation_app: valid_app(fs::read_to_string(DICTATION_APP).unwrap_or_default().trim())
                 .unwrap_or("chatgpt").to_owned(),
             power_long_fired: false,
@@ -653,6 +655,7 @@ impl DaemonState {
             .str("pen_suffix", &self.pen_suffix)
             .bool("connected", self.connected)
             .str("transport", &self.transport_kind)
+            .str("connection_mode",&self.connection_mode)
             .str("host_addr", &self.host_peer)
             .i64("battery", self.battery as i64)
             .bool("charging", self.charging)
@@ -971,6 +974,8 @@ fn run_event_loop(
                         .str("pen_suffix", &st.pen_suffix)
                         .str("device", "TR205")
                         .str("transport", &transport)
+                        .str("connection_mode",&st.connection_mode)
+                        .bool("bt_mic",true)
                         .i64("battery", st.battery as i64)
                         .bool("charging", st.charging)
                         .i64("volume", st.volume as i64)
@@ -990,7 +995,8 @@ fn run_event_loop(
                         dirty = true;
                     }
                 }
-                TransportEvent::HostMessage { line } => {
+                TransportEvent::HostMessage { session_id, line } => {
+                    if session_id != st.active_session_id || !st.connected {continue;}
                     if handle_host_json(&mut st, &line, &bridge, &player, &audio_stream) {
                         dirty = true;
                     }
@@ -1960,8 +1966,24 @@ fn handle_ui_command(
             }
             false
         }
+        "connection_mode" => {
+            let mode=val.get_str("mode").unwrap_or("");
+            if st.mic_streaming || st.recorder.is_some() || !bridge.set_policy(mode) {return false;}
+            st.connection_mode=mode.to_string();
+            if mode!="wifi" && !st.bt_enabled {
+                st.bt_enabled=true;
+                set_bt_discoverable_async(true);
+            }
+            let mut msg=JsonBuilder::new();
+            msg.str("type","connection_mode").str("mode",mode);
+            bridge.send_json_line(&msg.finish());
+            true
+        }
         "bt_toggle" => {
             let next = val.get_bool("enabled").unwrap_or(!st.bt_enabled);
+            if st.mic_streaming {return false;}
+            if !next && bridge.set_policy("wifi") {st.connection_mode="wifi".into();}
+            if next && bridge.set_policy("auto") {st.connection_mode="auto".into();}
             st.bt_enabled = next;
             set_bt_discoverable_async(next);
             true
@@ -2086,8 +2108,8 @@ fn start_mic(
     if st.recorder.is_some() {
         return false;
     }
-    if st.transport_kind != "wifi" {
-        st.focus_text = "无线话筒需要通过 Wi-Fi 连接电脑".to_string();
+    if !matches!(st.transport_kind.as_str(),"wifi"|"bt") {
+        st.focus_text = "请先连接蓝牙或 Wi-Fi".to_string();
         return true;
     };
 
@@ -2101,21 +2123,23 @@ fn start_mic(
         }
     });
 
-    let socket = match bridge.mic_socket(st.active_session_id, MIC_UDP_PORT) {
+    let socket = if st.transport_kind=="bt" {
+        audio::MicLink::Bluetooth(bridge.clone(),st.active_session_id)
+    } else { audio::MicLink::Wifi(match bridge.mic_socket(st.active_session_id, MIC_UDP_PORT) {
         Ok(socket) => socket,
         Err(err) => {
             eprintln!("[mic] cannot open wireless mic socket: {err}");
             st.focus_text = "麦克风启动失败，请重连 Wi-Fi".to_string();
             return true;
         }
-    };
+    }) };
     // Tell the host first so it can arm the virtual mic and press the app's dictation hotkey.
     let mut msg = JsonBuilder::new();
     static NEXT_RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let recording = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed).to_string();
     let Some(key) = bridge.mic_key(st.active_session_id, &recording) else { return false; };
     msg.str("type", "mic_start").str("app", &st.dictation_app).str("recording_id", &recording);
-    if !bridge.send_json_line(&msg.finish()) {
+    if !bridge.send_for(st.active_session_id,&msg.finish()) {
         st.focus_text = "无线话筒连接已断开".to_string();
         return true;
     }

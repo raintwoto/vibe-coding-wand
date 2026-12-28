@@ -68,6 +68,8 @@ Rectangle {
     onScreenOnChanged: if (!screenOn) { resetTap(); blinking = false; disarm() }
     onShowSettingsChanged: { blinking = false; disarm() }
     property bool connected: false
+    property string connectionMode: "auto"
+    property bool usingBT: false
     property bool mouseEnabled: false
     property bool mouseActive: false
     property bool screenOn: true
@@ -184,7 +186,9 @@ Rectangle {
                 return
             }
             if (msg.type === "hud_snapshot") {
-                root.connected = !!msg.connected && msg.transport === "wifi"
+                root.usingBT = msg.transport === "bt"
+                root.connectionMode = msg.connection_mode || "auto"
+                root.connected = !!msg.connected && (root.usingBT || msg.transport === "wifi")
                 var focusText = String(msg.focus || "")
                 if (focusText !== root.lastFocus && (focusText.indexOf("请先切到") === 0 || focusText === "请回到原录音窗口" ||
                     focusText.indexOf("请再次") === 0 || focusText.indexOf("草稿") === 0 || focusText === "请点选草稿输入框" ||
@@ -372,7 +376,7 @@ Rectangle {
             Item {
                 x: 5; y: 6; width: 14; height: 12
                 Repeater {
-                    model: [4, 14, 17, 0, 14, 0, 4]
+                    model: root.usingBT ? [4, 6, 21, 14, 21, 6, 4] : [4, 14, 17, 0, 14, 0, 4]
                     Row {
                         y: index * 1.6
                         property int bits: modelData
@@ -675,7 +679,7 @@ Rectangle {
                 font.family: root.face
                 font.pixelSize: 14
                 color: root.accent
-                text: !root.connected ? "Wi-Fi 未连接" : root.mouseActive ? "移动中" : "压下笔尖移动"
+                text: !root.connected ? "等待连接" : root.mouseActive ? "移动中" : "压下笔尖移动"
             }
 
             Rectangle {
@@ -824,6 +828,14 @@ Rectangle {
                             selected: root.btEnabled
                             onTapped: root.sendAction({action:"bt_toggle", enabled:!root.btEnabled})
                         }
+                    }
+                    PixelKey {
+                        width: 162; height: 60
+                        label: root.connectionMode === "auto" ? "自动 · 蓝牙优先" : root.connectionMode === "bt" ? "仅蓝牙" : "仅 Wi-Fi"
+                        detail: (root.connected ? root.usingBT ? "蓝牙已连接" : "Wi-Fi 已连接" : "等待连接") + " · 点按切换"
+                        tile: "#152E43"; line: "#75FFD0"; size: 16
+                        onTapped: if (!root.recording && !root.mouseActive)
+                            root.sendAction({action:"connection_mode", mode:root.connectionMode === "auto" ? "bt" : root.connectionMode === "bt" ? "wifi" : "auto"})
                     }
                     Repeater {
                         model: 2
