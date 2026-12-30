@@ -491,9 +491,23 @@ class WandTransportGateway:
             writer.close()
             return
 
-        if self.get_bt_session():
-            writer.close()
-            return
+        # A stale RFCOMM descriptor can outlive the physical link. The pen
+        # sends Wi-Fi hello only after it has actually attached the new session.
+        first_line = None
+        previous = self.get_bt_session()
+        if previous:
+            try:
+                first_line = await asyncio.wait_for(reader.readline(), 2)
+                hello = json.loads(first_line)
+                if (not isinstance(hello, dict) or hello.get("type") != "hello"
+                        or hello.get("transport") != "wifi" or pair != pairing.load()
+                        or self.primary_session() not in (None, previous)):
+                    writer.close()
+                    return
+            except (ValueError, OSError, asyncio.TimeoutError):
+                writer.close()
+                return
+            self.bt_status = "disconnected"
         # Infer default transport from peer IP (127.0.0.1 == USB adb reverse!)
         inferred_transport = "usb" if peer_ip in ("127.0.0.1", "::1") else "wifi"
         session_id = f"tcp-{uuid.uuid4().hex[:8]}"
@@ -540,7 +554,10 @@ class WandTransportGateway:
 
         try:
             while self._running:
-                line = await reader.readline()
+                if first_line is not None:
+                    line, first_line = first_line, None
+                else:
+                    line = await reader.readline()
                 if not line or self.sessions.get(session_id) is not sess or pair != pairing.load():
                     break
                 sess.last_seen = time.time()

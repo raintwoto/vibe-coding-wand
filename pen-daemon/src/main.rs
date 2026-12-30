@@ -13,6 +13,7 @@ mod codec;
 mod input;
 mod json;
 mod net_tools;
+mod wifi_power;
 mod transport;
 mod tts;
 mod ws;
@@ -528,6 +529,7 @@ struct DaemonState {
 
     // Periodic timers
     last_battery_poll: Instant,
+    wifi_power: wifi_power::Power,
     last_net_poll: Instant,
     last_heartbeat: Instant,
     last_approval_sec_broadcast: u32,
@@ -597,6 +599,7 @@ impl DaemonState {
             brightness_pct,
             screen_brightness,
             last_battery_poll: Instant::now(),
+            wifi_power: wifi_power::Power::new(),
             last_net_poll: Instant::now(),
             last_heartbeat: Instant::now(),
             last_approval_sec_broadcast: 0,
@@ -663,6 +666,7 @@ impl DaemonState {
             .bool("screen_on", self.screen_on)
             .i64("power_hold_stage", self.power_hold_stage as i64)
             .i64("brightness_pct", self.brightness_pct as i64)
+            .bool("wifi_asleep", self.wifi_power.asleep)
             .str("wifi_ssid", &strip_unsupported_glyphs(&self.wifi_ssid))
             .str("wifi_ip", &self.wifi_ip)
             .bool("bt_enabled", self.bt_enabled)
@@ -959,6 +963,8 @@ fn run_event_loop(
                     st.connected = true;
                     st.active_session_id = session_id;
                     st.transport_kind = transport.clone();
+                    st.wifi_power.since = (transport=="bt").then(Instant::now);
+                    st.wifi_power.ping = None;
                     st.host_peer = peer;
                     st.last_heartbeat = Instant::now();
                     if st.quota_label == "等待电脑桥接同步" {
@@ -991,6 +997,9 @@ fn run_event_loop(
                         st.draft_phase = DraftPhase::Idle;
                         st.connected = false;
                         st.transport_kind = "offline".to_string();
+                        st.wifi_power.since = None;
+                        st.wifi_power.ping = None;
+                        if st.connection_mode != "bt" && st.wifi_power.asleep {st.wifi_power.wake(0);}
                         st.host_peer.clear();
                         dirty = true;
                     }
@@ -1073,6 +1082,11 @@ fn run_event_loop(
             AppEvent::Maintenance => {
                 let now = Instant::now();
                 last_tick = now;
+                if st.wifi_power.tick(now,&st.connection_mode,st.mic_streaming || st.recorder.is_some()) {
+                    st.wifi_ssid.clear();
+                    st.wifi_ip.clear();
+                    dirty=true;
+                }
                 if st.mic_streaming && st.recorder.as_ref().is_some_and(|r| r.finished()) {
                     stop_mic(&mut st, &bridge);
                     dirty = true;
@@ -1174,7 +1188,7 @@ fn run_event_loop(
                 }
 
                 // Poll Wi-Fi SSID/IP & BT MAC telemetry every 5s
-                if st.screen_on && now.duration_since(st.last_net_poll) >= Duration::from_secs(5) {
+                if !st.wifi_power.asleep && st.screen_on && now.duration_since(st.last_net_poll) >= Duration::from_secs(5) {
                     st.last_net_poll = now;
                     let (ssid, ip) = read_wifi_info();
                     let bt_mac = read_bt_mac();
@@ -1268,6 +1282,10 @@ fn handle_host_json(
     };
 
     match msg_type {
+        "bt_ping" => {
+            if st.transport_kind=="bt" {st.wifi_power.ping=Some(Instant::now());}
+            false
+        }
         "antigravity_send_state" => {
             if st.send_id.is_empty() || val.get_str("send_id") != Some(st.send_id.as_str())
                 || st.dictation_app != "antigravity" || st.mic_streaming { return false; }
@@ -1790,6 +1808,9 @@ fn handle_ui_command(
         return false;
     };
 
+    if matches!(action,"wifi_scan"|"wifi_connect"|"wifi_reconnect") {
+        st.wifi_power.wake(60);
+    }
     match action {
         "dictation_app" => {
             if st.recorder.is_some() { return false; }
@@ -1970,6 +1991,7 @@ fn handle_ui_command(
             let mode=val.get_str("mode").unwrap_or("");
             if st.mic_streaming || st.recorder.is_some() || !bridge.set_policy(mode) {return false;}
             st.connection_mode=mode.to_string();
+            if mode=="wifi" {st.wifi_power.wake(0);}
             if mode!="wifi" && !st.bt_enabled {
                 st.bt_enabled=true;
                 set_bt_discoverable_async(true);
@@ -2274,6 +2296,7 @@ fn trigger_switch_to_stock_os(
     ws_hub: &WsHub,
     stream_stop: &Arc<AtomicBool>,
 ) -> ! {
+    st.wifi_power.wake(0);
     eprintln!("[vibewandd] Switching to Stock Sogou Dicpen OS...");
     stream_stop.store(true, Ordering::Relaxed);
     cancel_ptt(st);

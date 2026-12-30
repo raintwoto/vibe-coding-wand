@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run([res/'runtime/bin/WandBridge','-B','-s',res/'start.py','--self-test'],env=env,check=True)
 if '--prepare' in sys.argv: sys.exit()
 meta=dict(CFBundleIdentifier='local.vibewand.desktop', CFBundleName='VibeWand',CFBundleDisplayName='VibeWand',
-    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.12',CFBundleVersion='43',
+    CFBundlePackageType='APPL',CFBundleExecutable='VibeWand', CFBundleShortVersionString='1.3.13',CFBundleVersion='45',
     LSMinimumSystemVersion='14.0',CFBundleIconFile='Wand', NSHighResolutionCapable=True,
     NSBluetoothAlwaysUsageDescription='通过蓝牙连接已绑定的词典笔，接收按键和语音。',
     NSMicrophoneUsageDescription='连接词典笔无线麦克风并转发听写音频。', NSLocalNetworkUsageDescription='发现并连接同一 Wi-Fi 上的 TR205 词典笔。',

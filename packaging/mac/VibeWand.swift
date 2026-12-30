@@ -317,7 +317,22 @@ struct Panel: View {
                     Text(model.live ? "正在听写" : model.online ? "词典笔已连接" : "等待词典笔").font(.system(size:24,weight:.semibold))
                     if model.online {
                         HStack(spacing:14) {
-                            Label(model.transport == "bt" ? "蓝牙" : model.transport == "wifi" ? "Wi-Fi" : model.transport.uppercased(),systemImage:model.transport == "bt" ? "antenna.radiowaves.left.and.right" : "wifi")
+                            if model.transport == "bt" {
+                                HStack(spacing: 5) {
+                                    Path { p in
+                                        p.move(to: CGPoint(x:1,y:4))
+                                        for (x,y) in [(11,13),(6,17),(6,0),(11,4),(1,13)] {
+                                            p.addLine(to:CGPoint(x:x,y:y))
+                                        }
+                                    }.stroke(style:StrokeStyle(lineWidth:1.8,lineCap:.round,lineJoin:.round))
+                                        .frame(width:12,height:17).accessibilityHidden(true)
+                                    Text("蓝牙")
+                                }
+                            } else if model.transport == "wifi" {
+                                Label("Wi-Fi", systemImage:"wifi")
+                            } else {
+                                Text(model.transport.uppercased())
+                            }
                             if model.battery >= 0 {
                                 Label("\(model.battery)%",systemImage:model.battery < 20 ? "battery.25" : "battery.75").foregroundStyle(model.battery < 20 ? peach : mint)
                             }

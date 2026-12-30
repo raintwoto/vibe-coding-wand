@@ -7,15 +7,35 @@ import pty
 import secrets
 import select
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import mac_spp
 import pairing
 from server import HostBridgeService
-from transports import WandTransportGateway
+from transports import WandTransportGateway, PenSession
 from mic_relay import MicRelay
 
 
 class MacSPP(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_bt_only_yields_to_authenticated_wifi_hello(self):
+        g = WandTransportGateway({}, AsyncMock(), AsyncMock())
+        g._running = True
+        stale = PenSession("old", "bt", "local", AsyncMock(), Mock())
+        g.sessions["old"] = stale
+        with patch.object(pairing, "load", return_value=("test", bytes(32))), patch.object(
+                pairing, "authenticate", AsyncMock(return_value=bytes(32))):
+            for kind in ("key_action", "hello"):
+                reader = asyncio.StreamReader()
+                reader.feed_data(json.dumps(dict(type=kind, transport="wifi")).encode()+b"\n")
+                reader.feed_eof()
+                writer = Mock()
+                writer.get_extra_info.return_value = ("192.0.2.1", 12345)
+                await g._handle_tcp_client(reader, writer)
+                if kind != "hello":
+                    stale.close_fn.assert_not_called()
+        stale.close_fn.assert_called_once()
+        g.on_pen_message.assert_awaited_once()
+        self.assertEqual(g.on_pen_message.await_args.args[1]["type"], "hello")
+
     async def test_audio_during_start_and_return_to_wifi(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)

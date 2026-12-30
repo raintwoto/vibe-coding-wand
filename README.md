@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.12/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.12</strong></a>　·　
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.13/VibeWand-Mac.dmg"><strong>下载 VibeWand 1.3.13</strong></a>　·　
   <a href="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"><strong>下载 BlackHole 2ch</strong></a>　·　
-  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.12">版本说明</a>
+  <a href="https://github.com/raintwoto/vibe-coding-wand/releases/tag/v1.3.13">版本说明</a>
 </p>
 
 <p align="center">
@@ -24,11 +24,11 @@
 
 **只需先下载 Mac 安装包。** 打开应用后，点击「安装 BlackHole ↓」即可直接下载官方 2ch 驱动。应用也内置了 USB 刷笔工具。
 
-**1.3.12 蓝牙版**　通过 BlackHole 使用 ChatGPT、Gemini、Antigravity 和 Skydive 自带的听写。保留 USB 刷写、配对和后台恢复，移除独立离线转写模型及相关依赖。
+**1.3.13 蓝牙省电版**　通过 BlackHole 使用 ChatGPT、Gemini、Antigravity 和 Skydive 自带的听写。保留 USB 刷写、配对和后台恢复，移除独立离线转写模型及相关依赖。
 
-**从 1.3.7 至 1.3.11 升级**　先在 Mac 点击「检查更新」，再用 USB 连接笔，点击「绑定或更新」。旧笔端需要刷写一次才能使用蓝牙语音。若双头 USB-C 无法识别，试用 USB-A 转 USB-C 数据线。
+**从 1.3.7 至 1.3.12 升级**　先在 Mac 点击「检查更新」，再用 USB 连接笔，点击「绑定或更新」。包括 1.3.12 在内的旧笔端需要刷写一次才能使用省电切换和新图标。若双头 USB-C 无法识别，试用 USB-A 转 USB-C 数据线。
 
-**蓝牙优先，Wi-Fi 备用**　在 Mac「系统设置 → 蓝牙」中配对 VibeCodingWand-TR205。笔上滑进入设置，可选「自动 · 蓝牙优先」「仅蓝牙」「仅 Wi-Fi」。保留同一局域网的 Wi-Fi 配置，蓝牙断开时可自动回退。录音中断后请重新录音。
+**蓝牙优先，Wi-Fi 备用**　在 Mac「系统设置 → 蓝牙」中配对 VibeCodingWand-TR205。笔上滑进入设置，可选「自动 · 蓝牙优先」「仅蓝牙」「仅 Wi-Fi」。自动模式下，蓝牙稳定约 10 秒后，笔会在空闲时关闭 Wi-Fi。蓝牙断开后，笔会重新开启 Wi-Fi，请保留同一局域网的网络配置。仅 Wi-Fi 模式下蓝牙不会接管。手动扫描和配置 Wi-Fi 时，笔会临时唤醒无线网络。录音中断后请重新录音。
 
 **从 1.3.6 及更早的公开版升级**　先安装新版 Mac 应用，再用 USB 连接词典笔，点击「检查 USB」→「绑定或更新」即可获得应用锁定、大字设置和新版密码键盘。
 
@@ -38,11 +38,11 @@
 
 | 下载 | 用途 |
 | --- | --- |
-| [**VibeWand 1.3.12** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.12/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
+| [**VibeWand 1.3.13** · Mac 安装包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.13/VibeWand-Mac.dmg) | 绑定词典笔、更新笔端程序、设置标签和转发声音 |
 | [**BlackHole 2ch 0.7.1** · 官方 PKG 直链](https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg) | 把笔的声音送入 Mac 听写应用。已安装 2ch 版可跳过 |
-| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.12/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
+| [TR205 独立 USB 刷写包](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.13/TR205-USB.zip) | 单独更新笔端或恢复上一版 |
 
-[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.12/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
+[安装包 SHA-256 校验值](https://github.com/raintwoto/vibe-coding-wand/releases/download/v1.3.13/SHA256SUMS) · [BlackHole 官网](https://existential.audio/blackhole/) · [刷写和恢复说明](packaging/pen/使用说明.txt)
 
 > [!IMPORTANT]
 > VibeWand 采用本地签名，未经 Apple 公证。macOS 可能拦截首次打开，请先核对下载来源和校验值。刷写仅适用于已开启 ADB 的搜狗 S10（TR205），期间请保持供电。

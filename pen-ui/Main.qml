@@ -108,6 +108,7 @@ Rectangle {
     property bool batteryCharging: false
     property int volumePct: 80
     property int brightnessPct: 80
+    property bool wifiAsleep: false
     property string wifiSsid: ""
     property string wifiIp: ""
     property bool btEnabled: true
@@ -210,6 +211,7 @@ Rectangle {
                 root.batteryCharging = !!msg.charging
                 if (msg.volume !== undefined) root.volumePct = Number(msg.volume);
                 if (msg.brightness_pct !== undefined) root.brightnessPct = Number(msg.brightness_pct);
+                root.wifiAsleep = !!msg.wifi_asleep
                 if (msg.wifi_ssid !== undefined) root.wifiSsid = msg.wifi_ssid ? String(msg.wifi_ssid) : "";
                 if (msg.wifi_ip !== undefined) root.wifiIp = msg.wifi_ip ? String(msg.wifi_ip) : "";
                 if (msg.bt_enabled !== undefined) root.btEnabled = !!msg.bt_enabled;
@@ -373,21 +375,36 @@ Rectangle {
             readonly property color ink: "#FFF8E6"
             readonly property color power: root.batteryPct <= 15 ? "#FF9498" : mint
             // Draw live controls over the four illustrated regions of the approved artwork.
-            Item {
-                x: 5; y: 6; width: 14; height: 12
-                Repeater {
-                    model: root.usingBT ? [4, 6, 21, 14, 21, 6, 4] : [4, 14, 17, 0, 14, 0, 4]
-                    Row {
-                        y: index * 1.6
-                        property int bits: modelData
-                        Repeater {
-                            model: 5
-                            Rectangle {
-                                width: 3; height: 2
-                                color: parent.bits & (16 >> index) ? (root.connected ? grid.mint : "#FF909B") : "transparent"
-                            }
+            Canvas {
+                x: 3; y: 2; width: 19; height: 19
+                property string link: !root.connected ? "offline" : root.usingBT ? "bt" : "wifi"
+                onLinkChanged: requestPaint()
+                onAvailableChanged: if (available) requestPaint()
+                onPaint: {
+                    var c = getContext("2d")
+                    c.clearRect(0,0,19,19)
+                    c.strokeStyle = link === "offline" ? "#FF909B" : grid.mint.toString()
+                    c.fillStyle = c.strokeStyle
+                    c.lineWidth = 2
+                    c.lineCap = "round"
+                    c.lineJoin = "round"
+                    c.beginPath()
+                    if (link === "bt") {
+                        c.moveTo(4,5); c.lineTo(14,14); c.lineTo(9,18)
+                        c.lineTo(9,1); c.lineTo(14,5); c.lineTo(4,14)
+                    } else if (link === "wifi") {
+                        for (var r=13; r>=5; r-=4) {
+                            c.moveTo(9.5 - r*Math.sin(0.71),16 - r*Math.cos(0.71))
+                            c.arc(9.5,16,r,-Math.PI/2-0.71,-Math.PI/2+0.71,false)
                         }
+                        c.stroke()
+                        c.beginPath(); c.arc(9.5,16,1.6,0,2*Math.PI,false); c.fill()
+                        return
+                    } else {
+                        c.moveTo(5,5); c.lineTo(14,14)
+                        c.moveTo(5,14); c.lineTo(14,5)
                     }
+                    c.stroke()
                 }
             }
             Text {
@@ -807,10 +824,30 @@ Rectangle {
                             }
                         }
                     }
+                    PixelKey {
+                        width: 162; height: 54; size: 17
+                        label: "自动 · 蓝牙优先"
+                        selected: root.connectionMode === "auto"
+                        detail: root.connected ? root.usingBT ? "蓝牙已连接" : "Wi-Fi 已连接" : "等待连接"
+                        onTapped: if (!selected && !root.recording && !root.mouseActive)
+                            root.sendAction({action:"connection_mode",mode:"auto"})
+                    }
+                    Row {
+                        spacing: 4
+                        Repeater {
+                            model: ["仅蓝牙","仅 Wi-Fi"]
+                            PixelKey {
+                                width: 79; height: 48; size: 16; label: modelData
+                                selected: root.connectionMode === (index ? "wifi" : "bt")
+                                onTapped: if (!selected && !root.recording && !root.mouseActive)
+                                    root.sendAction({action:"connection_mode",mode:index ? "wifi" : "bt"})
+                            }
+                        }
+                    }
                     Row {
                         spacing: 4
                         PixelKey {
-                            width: 104; height: 58; label: "Wi-Fi  ›"; detail: root.wifiSsid || "选择网络"
+                            width: 104; height: 58; label: "Wi-Fi  ›"; detail: root.wifiAsleep ? "省电休眠" : root.wifiSsid || "选择网络"
                             tile: "#172954"; line: "#679CE6"
                             onTapped: { root.subPage = "wifi"; prefs.scan() }
                         }
@@ -828,14 +865,6 @@ Rectangle {
                             selected: root.btEnabled
                             onTapped: root.sendAction({action:"bt_toggle", enabled:!root.btEnabled})
                         }
-                    }
-                    PixelKey {
-                        width: 162; height: 60
-                        label: root.connectionMode === "auto" ? "自动 · 蓝牙优先" : root.connectionMode === "bt" ? "仅蓝牙" : "仅 Wi-Fi"
-                        detail: (root.connected ? root.usingBT ? "蓝牙已连接" : "Wi-Fi 已连接" : "等待连接") + " · 点按切换"
-                        tile: "#152E43"; line: "#75FFD0"; size: 16
-                        onTapped: if (!root.recording && !root.mouseActive)
-                            root.sendAction({action:"connection_mode", mode:root.connectionMode === "auto" ? "bt" : root.connectionMode === "bt" ? "wifi" : "auto"})
                     }
                     Repeater {
                         model: 2
